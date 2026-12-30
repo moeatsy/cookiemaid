@@ -4,6 +4,14 @@ import { isHostWhitelisted, planAddWildcard, planAddExact, planRemove } from './
 import { stripWww, safeHostname } from './lib/domains.js';
 import { cookiePartitionSite, cookieGoverningHost, isFirstPartyPartitioned } from './lib/cookies.js';
 import { GLOBAL_RULES_KEY, rulesForHost, ruleVerdict } from './lib/cookie-rules.js';
+import {
+  sanitizePendingMap,
+  upsertPending,
+  removePending,
+  cancelMatchingPending,
+  partitionDue,
+  nextDelayMs,
+} from './lib/pending-cleanups.js';
 
 // === STORAGE LAYOUT ===
 // storage.sync  — settings + whitelist + greylist (cross-device, low write rate)
@@ -21,7 +29,7 @@ const SYNC_DEFAULTS = {
   cleanOnStartup: false,
   cleanThirdParty: true,      // default: store-wide sweep on close (3rd-party cookies, CAD-style)
   scheduledCleanupMinutes: 0,
-  cleanupDelaySeconds: 10,    // debounce before the third-party sweep
+  cleanupDelaySeconds: 10,    // grace period before tab-close / navigation cleanup
   cleanLocalStorage: false,   // off by default — JIT permission in welcome flow
   cleanIndexedDB: false,
   cleanCache: false,
@@ -484,44 +492,64 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     return;
   }
 
-  // Default: surgical per-domain cleanup. Removes the closed site's own
-  // cookies plus any partitioned (CHIPS) cookies scoped to it — nothing else.
+  // Surgical per-domain cleanup. Removes the closed site's own cookies plus
+  // any partitioned (CHIPS) cookies scoped to it — honoring the same cleanup
+  // grace period so an accidental tab close gives you time to reopen it.
   const target = stripWww(hostname);
-  if (await isHostnameStillOpen(target, tabId)) return;
-  // Pass the real hostname too: storage is origin-keyed, so clearing a service
-  // worker registered under www.google.com needs that exact origin, not the
-  // www-stripped google.com used for cookie matching.
-  await cleanCookiesForDomain(target, hostname);
+  await scheduleDomainCleanup(target, hostname, tabId);
+});
+
+chrome.tabs.onCreated.addListener((tab) => {
+  if (tab?.id == null) return;
+  const h = safeHostname(tab.url || tab.pendingUrl || '');
+  if (h) {
+    tabUrlCache.set(tab.id, h);
+    persistTabCache();
+  }
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
-  // Capture the previous host BEFORE the cache is updated below, so navigation
-  // detection compares against where the tab actually came from. We update the
-  // cache ONLY from info.url (the authoritative URL-change signal), never from
-  // tab.url: onUpdated also fires for status/title/favicon ticks on which
-  // tab.url already reflects the NEW URL. Writing the cache from tab.url on one
-  // of those ticks would overwrite prevHost before the real url tick arrives,
-  // making prevTarget === newHost below and silently skipping cleanOnNavigation.
-  const prevHost = tabUrlCache.get(tabId);
-
-  // Refresh the toolbar icon's protected-state indicator on navigation. This is
-  // independent of cleanOnNavigation — the indicator should track the address
-  // bar even when nav-triggered cleanup is off. The whitelist context-menu
-  // titles track the address bar the same way.
-  if (info.url) { await updateActionIcon(tabId, info.url); await updateWhitelistMenu(info.url); }
-
+  // Update the cache ONLY from info.url (the authoritative URL-change signal),
+  // never from tab.url: onUpdated also fires for status/title/favicon ticks on
+  // which tab.url already reflects the NEW URL. Writing the cache from tab.url
+  // on one of those ticks would overwrite prevHost before the real url tick
+  // arrives, making prevTarget === newTarget below and silently skipping
+  // cleanOnNavigation.
   if (!info.url) return;
+
+  // Capture prevHost and update tabUrlCache SYNCHRONOUSLY before any await:
+  // otherwise a fast tab close (onRemoved) arriving while updateActionIcon /
+  // updateWhitelistMenu are still in flight would read an empty cache entry
+  // and silently skip cleanup.
+  const prevHost = tabUrlCache.get(tabId);
   const newHost = safeHostname(info.url);
+  if (newHost) {
+    tabUrlCache.set(tabId, newHost);
+    persistTabCache();
+  }
+
+  // Refresh the toolbar icon's protected-state indicator and context-menu
+  // titles on navigation (independent of cleanOnNavigation). Run without
+  // blocking the tab-state logic below so cosmetic UI updates never race a
+  // fast tab close.
+  updateActionIcon(tabId, info.url).catch(() => {});
+  updateWhitelistMenu(info.url).catch(() => {});
+
   if (!newHost) return;
-  tabUrlCache.set(tabId, newHost);
-  persistTabCache();
+
+  // If the user reopened or navigated back to a site that's waiting in the
+  // per-domain grace-period queue, cancel its pending cleanup — guarded by
+  // checking that this tab hasn't already closed so an in-flight onUpdated
+  // can never cancel a cleanup queued by a fast onRemoved of the same tab.
+  const newTarget = stripWww(newHost);
+  await cancelPendingDomainCleanup(newTarget, () => tabUrlCache.has(tabId));
 
   const settings = await getSyncSettings();
   if (!settings.enabled || !settings.cleanOnNavigation) return;
 
   if (!prevHost) return;
   const prevTarget = stripWww(prevHost);
-  if (prevTarget === stripWww(newHost)) return;
+  if (prevTarget === newTarget) return;
 
   if (settings.cleanThirdParty) {
     // Domain changed; sweep all non-open, non-whitelisted cookies. Remember the
@@ -532,11 +560,11 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
     return;
   }
 
-  // Default: clean only the domain we navigated away from. Pass the real
-  // previous hostname so origin-keyed storage (service workers, Cache, etc.) is
-  // cleared under the exact origin, not the www-stripped registrable domain.
-  if (await isHostnameStillOpen(prevTarget, tabId)) return;
-  await cleanCookiesForDomain(prevTarget, prevHost);
+  // Surgical per-domain cleanup for the domain we navigated away from,
+  // honoring the cleanup grace period. Pass the real previous hostname so
+  // origin-keyed storage (service workers, Cache, etc.) is cleared under the
+  // exact origin, not the www-stripped registrable domain.
+  await scheduleDomainCleanup(prevTarget, prevHost, tabId);
 });
 
 // === ALARMS ===
@@ -550,6 +578,9 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     // suspended before the timer fired, this alarm runs the sweep instead.
     if (pendingSweepTimer) { clearTimeout(pendingSweepTimer); pendingSweepTimer = null; }
     await sweepNonOpenCookies('tab-close-sweep');
+  } else if (alarm.name === PENDING_DOMAIN_ALARM) {
+    // Backstop for scheduleDomainCleanup's in-memory timer after SW suspension.
+    await flushDueDomainCleanups();
   } else if (alarm.name === 'daily-reset') {
     await rolloverDayIfNeeded();
     await updateBadge();
@@ -591,13 +622,24 @@ async function rolloverDayIfNeeded() {
 
 // === TAB QUERIES ===
 
+// Extract normalized hostnames for both a tab's committed URL and its
+// pendingUrl (e.g. a tab being reopened via Ctrl+Shift+T before the server
+// responds) so a still-loading reopened tab is already treated as open.
+function tabHosts(tab) {
+  const out = [];
+  const u = stripWww(safeHostname(tab.url || '') || '');
+  if (u) out.push(u);
+  const p = stripWww(safeHostname(tab.pendingUrl || '') || '');
+  if (p && p !== u) out.push(p);
+  return out;
+}
+
 async function isHostnameStillOpen(target, excludeTabId = null) {
   if (!target) return false;
   const tabs = await chrome.tabs.query({});
   return tabs.some(t => {
     if (excludeTabId != null && t.id === excludeTabId) return false;
-    const h = stripWww(safeHostname(t.url) || '');
-    return h && (h === target || h.endsWith('.' + target));
+    return tabHosts(t).some(h => h === target || h.endsWith('.' + target));
   });
 }
 
@@ -809,6 +851,136 @@ async function manualSiteClean(target, realHost) {
   return count;
 }
 
+function resolveCleanupDelaySec(settings) {
+  const raw = Number.isFinite(settings.cleanupDelaySeconds)
+    ? settings.cleanupDelaySeconds
+    : SYNC_DEFAULTS.cleanupDelaySeconds;
+  return Math.max(0, Math.min(300, raw));
+}
+
+// === DELAYED PER-DOMAIN CLEANUP (GRACE PERIOD) ===
+//
+// Decoupled from cleanThirdParty: when third-party sweeping is off, closing a
+// tab (or navigating away) still honors cleanupDelaySeconds so an accidental
+// Ctrl+W doesn't wipe cookies before you can reopen the tab. Each pending
+// domain tracks its own deadline (`dueAt`) and is mirrored to
+// chrome.storage.session with a backstop alarm so MV3 service-worker
+// suspension never drops queued cleanups.
+const SESSION_PENDING_DOMAINS_KEY = 'pendingDomainCleanups';
+const PENDING_DOMAIN_ALARM = 'pending-domain-cleanup';
+let pendingDomainCleanups = {};
+let pendingDomainsLoaded = false;
+let pendingDomainTimer = null;
+let pendingDomainQueue = Promise.resolve();
+
+function serializePendingDomains(fn) {
+  const next = pendingDomainQueue.then(fn, fn);
+  pendingDomainQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+async function ensurePendingDomainsLoaded() {
+  if (pendingDomainsLoaded) return;
+  pendingDomainsLoaded = true;
+  if (!chrome.storage?.session) return;
+  try {
+    const stored = await chrome.storage.session.get(SESSION_PENDING_DOMAINS_KEY);
+    pendingDomainCleanups = sanitizePendingMap(stored[SESSION_PENDING_DOMAINS_KEY]);
+  } catch {}
+}
+
+async function persistPendingDomains() {
+  if (!chrome.storage?.session) return;
+  try {
+    await chrome.storage.session.set({ [SESSION_PENDING_DOMAINS_KEY]: pendingDomainCleanups });
+  } catch {}
+}
+
+function armPendingDomainTimers() {
+  if (pendingDomainTimer) { clearTimeout(pendingDomainTimer); pendingDomainTimer = null; }
+  const delayMs = nextDelayMs(pendingDomainCleanups, Date.now());
+  if (delayMs === null) {
+    chrome.alarms.clear(PENDING_DOMAIN_ALARM).catch(() => {});
+    return;
+  }
+  pendingDomainTimer = setTimeout(() => {
+    pendingDomainTimer = null;
+    flushDueDomainCleanups().catch(() => {});
+  }, delayMs);
+  // Backstop fires only if the SW is suspended before the in-memory timer.
+  // Set slightly past the timer (and never under the ~30s alarm floor) so the
+  // timer wins whenever the SW stays alive.
+  chrome.alarms.create(PENDING_DOMAIN_ALARM, {
+    delayInMinutes: Math.max(0.5, delayMs / 60000 + 0.25),
+  }).catch(() => {});
+}
+
+async function cancelPendingDomainCleanup(openHost, shouldCancel = null) {
+  if (!openHost) return;
+  if (pendingDomainsLoaded && Object.keys(pendingDomainCleanups).length === 0) return;
+  await serializePendingDomains(async () => {
+    if (shouldCancel && !shouldCancel()) return;
+    await ensurePendingDomainsLoaded();
+    const res = cancelMatchingPending(pendingDomainCleanups, openHost);
+    if (!res.changed) return;
+    pendingDomainCleanups = res.map;
+    await persistPendingDomains();
+    armPendingDomainTimers();
+  });
+}
+
+async function scheduleDomainCleanup(target, realHost = target, excludeTabId = null) {
+  if (!target) return;
+  const settings = await getSyncSettings();
+  if (!settings.enabled) return;
+  if (await isHostnameStillOpen(target, excludeTabId)) return;
+
+  const delaySec = resolveCleanupDelaySec(settings);
+  if (delaySec === 0) {
+    await serializePendingDomains(async () => {
+      await ensurePendingDomainsLoaded();
+      const res = removePending(pendingDomainCleanups, target);
+      if (!res.changed) return;
+      pendingDomainCleanups = res.map;
+      await persistPendingDomains();
+      armPendingDomainTimers();
+    });
+    await cleanCookiesForDomain(target, realHost);
+    return;
+  }
+
+  const dueAt = Date.now() + delaySec * 1000;
+  await serializePendingDomains(async () => {
+    await ensurePendingDomainsLoaded();
+    pendingDomainCleanups = upsertPending(pendingDomainCleanups, target, realHost, dueAt);
+    await persistPendingDomains();
+    armPendingDomainTimers();
+  });
+}
+
+async function flushDueDomainCleanups() {
+  const due = await serializePendingDomains(async () => {
+    await ensurePendingDomainsLoaded();
+    const { due: ready, remaining } = partitionDue(pendingDomainCleanups, Date.now());
+    pendingDomainCleanups = remaining;
+    await persistPendingDomains();
+    armPendingDomainTimers();
+    return ready;
+  });
+  if (!due.length) return;
+
+  const settings = await getSyncSettings();
+  if (!settings.enabled) return;
+
+  for (const { target, realHost } of due) {
+    if (await isHostnameStillOpen(target)) continue;
+    await cleanCookiesForDomain(target, realHost);
+  }
+}
+
+// Re-arm any per-domain grace-period cleanups persisted before SW suspension.
+flushDueDomainCleanups().catch(() => {});
+
 // Debounced trigger for the tab-close / navigation sweep. The in-memory timer
 // gives a snappy delay while the SW is alive; the 'pending-cleanup' alarm is a
 // backstop that re-runs the sweep if the SW is suspended before the timer
@@ -819,7 +991,7 @@ async function scheduleSweep(tag = 'tab-close-sweep') {
   if (!settings.enabled) return;
   // Coalesce: a fresh trigger supersedes any pending one.
   if (pendingSweepTimer) { clearTimeout(pendingSweepTimer); pendingSweepTimer = null; }
-  const delaySec = Math.max(0, Math.min(300, settings.cleanupDelaySeconds || 0));
+  const delaySec = resolveCleanupDelaySec(settings);
   if (delaySec === 0) {
     await chrome.alarms.clear('pending-cleanup').catch(() => {});
     await sweepNonOpenCookies(tag);
@@ -853,8 +1025,7 @@ async function sweepNonOpenCookies(tag = 'scheduled-sweep') {
   const tabs = await chrome.tabs.query({});
   const openHosts = new Set();
   for (const t of tabs) {
-    const h = stripWww(safeHostname(t.url) || '');
-    if (h) openHosts.add(h);
+    for (const h of tabHosts(t)) openHosts.add(h);
   }
   const hostHasOpenTab = (host) =>
     !!host && [...openHosts].some(h => h === host || h.endsWith('.' + host));

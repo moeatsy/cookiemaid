@@ -147,7 +147,7 @@ async function commitWhitelist() {
 
 async function requestBrowsingData() {
   els.permResult.className = 'perm-result';
-  els.permResult.textContent = 'Asking Chrome…';
+  els.permResult.textContent = 'Asking the browser…';
   els.grantBd.disabled = true;
   els.skipBd.disabled = true;
   try {

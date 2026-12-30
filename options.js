@@ -204,7 +204,7 @@ function setupSectionNav() {
 // idempotent — returns true immediately when already granted.
 async function ensureBrowsingDataPermission(reason) {
   const banner = document.getElementById('bd-status');
-  showBdBanner(banner, '', `Asking Chrome for permission to clear ${labelForReason(reason)}…`);
+  showBdBanner(banner, '', `Asking the browser for permission to clear ${labelForReason(reason)}…`);
 
   try {
     const granted = await chrome.permissions.request({ permissions: ['browsingData'] });
@@ -262,7 +262,7 @@ async function refreshBrowsingDataStatus() {
   banner.classList.add('danger');
   banner.replaceChildren();
   const text = document.createElement('span');
-  text.textContent = 'Storage cleanup is enabled but Chrome permission was revoked. ';
+  text.textContent = 'Storage cleanup is enabled, but the browser permission was revoked. ';
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'banner-action';
@@ -286,7 +286,7 @@ async function refreshSyncStatus() {
   try {
     const bytes = await chrome.storage.sync.getBytesInUse(null);
     const kb = (bytes / 1024).toFixed(1);
-    el.textContent = `Synced via your Chrome account · using ${kb} KB of 100 KB.`;
+    el.textContent = `Synced via your browser account · using ${kb} KB of 100 KB.`;
     el.classList.add('success');
   } catch {
     el.classList.add('danger');

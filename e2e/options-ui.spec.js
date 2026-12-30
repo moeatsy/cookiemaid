@@ -48,3 +48,15 @@ test('JSON export omits the clean history (privacy) but keeps settings + counter
   expect(parsed.local.totalCleaned, 'aggregate counter kept').toBe(42);
   expect(parsed.sync.whitelist, 'whitelist kept').toContain('example.org');
 });
+
+test('options UI copy is browser-neutral and documents decoupled grace period', async ({ driver }) => {
+  await expect(driver.page.locator('#sync-status')).toContainText('Synced via your browser account');
+  await expect(driver.page.locator('#kbd-link')).toHaveText('Configure →');
+
+  const bodyText = await driver.page.locator('main.page-content').innerText();
+  expect(bodyText).toContain('When the browser starts');
+  expect(bodyText).toContain('Requires an extra browser permission');
+  expect(bodyText).toContain("across your devices via the browser's own storage.sync");
+  expect(bodyText).toContain('Applies regardless of the third-party cookie setting');
+  expect(bodyText).not.toMatch(/\bChrome\b/);
+});

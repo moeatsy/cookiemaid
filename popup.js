@@ -85,9 +85,9 @@ function resolveSite(tab) {
   let u;
   try { u = new URL(tab.url); } catch { state.isInternal = true; return; }
 
-  // Treat chrome://, about:, edge://, extension://, file://, view-source: as internal.
-  const internalSchemes = ['chrome:', 'about:', 'edge:', 'chrome-extension:', 'moz-extension:', 'view-source:', 'file:', 'devtools:'];
-  if (internalSchemes.includes(u.protocol) || !u.hostname) {
+  // Treat non-http(s) pages (chrome://, vivaldi://, brave://, opera://, edge://,
+  // about:, extension://, file://, view-source:, devtools:, …) as internal.
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) {
     state.isInternal = true;
     return;
   }

@@ -48,13 +48,13 @@
           <input type="checkbox" id="cleanOnNavigation">
           <span>
             <span class="row-label">When I navigate away from a site</span>
-            <span class="row-help">Aggressive — cleans the site you just left the moment you switch domains, even mid-session.</span>
+            <span class="row-help">Aggressive — cleans the site you just left when you switch domains (after the grace period below), even mid-session.</span>
           </span>
         </label>
         <label class="row">
           <input type="checkbox" id="cleanOnStartup">
           <span>
-            <span class="row-label">When Chrome starts</span>
+            <span class="row-label">When the browser starts</span>
             <span class="row-help">Wipes all non-whitelisted cookies on browser launch.</span>
           </span>
         </label>
@@ -77,12 +77,12 @@
             <option value="120">2 minutes</option>
           </select>
         </label>
-        <p class="section-desc">How long CookieMaid waits after a tab closes before sweeping. While “Also remove third-party cookies” is on (the default), the sweep clears <em>all</em> cookies for sites with no open tab — first- <strong>and</strong> third-party — so this grace period covers the site you just closed too. Reopen a tab within the window and its cookies are kept; bulk tab closes group into one sweep. With third-party removal off, the closed site is cleaned immediately and this delay doesn’t apply.</p>
+        <p class="section-desc">How long CookieMaid waits after a tab closes (or navigates away) before cleaning its cookies. Applies regardless of the third-party cookie setting — reopen a tab within this window and its cookies are kept. Set to <strong>Immediately</strong> to skip the wait.</p>
       </section>
 
       <section id="storage" class="section">
         <h2 class="section-title">Storage to clean</h2>
-        <p class="section-desc">What else gets removed alongside cookies. <strong>Requires an extra Chrome permission</strong> — granted just-in-time the first time you turn one on.</p>
+        <p class="section-desc">What else gets removed alongside cookies. <strong>Requires an extra browser permission</strong> — granted just-in-time the first time you turn one on.</p>
 
         <label class="row">
           <input type="checkbox" id="cleanCookies" checked disabled>
@@ -219,7 +219,7 @@
 
       <section id="sync" class="section">
         <h2 class="section-title">Sync &amp; backup</h2>
-        <p class="section-desc">Whitelist, greylist, and settings sync across your Chrome devices via Chrome's own <code>storage.sync</code>. Logs and stats stay local.</p>
+        <p class="section-desc">Whitelist, greylist, and settings sync across your devices via the browser's own <code>storage.sync</code>. Logs and stats stay local.</p>
 
         <div id="sync-status" class="banner" role="status">Checking sync state…</div>
 
@@ -236,7 +236,7 @@
           <dt>Version</dt><dd id="about-version"></dd>
           <dt>Privacy policy</dt><dd><a href="https://extkit.dev/cookieflush/policy" target="_blank" rel="noopener">View →</a></dd>
           <dt>Source code</dt><dd><a href="https://github.com/moeatsy/cookiemaid" target="_blank" rel="noopener">GitHub →</a></dd>
-          <dt>Keyboard shortcuts</dt><dd><a href="chrome://extensions/shortcuts" id="kbd-link">Configure in Chrome →</a></dd>
+          <dt>Keyboard shortcuts</dt><dd><a href="chrome://extensions/shortcuts" id="kbd-link">Configure →</a></dd>
         </dl>
         <p class="section-desc">CookieMaid is open-source. No telemetry. No accounts. No remote servers.</p>
       </section>

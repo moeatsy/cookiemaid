@@ -8,9 +8,9 @@
 
 - ✅ Whitelist trusted sites (banks, email, GitHub)
 - ✅ Greylist for temporary protection (default 7 days)
-- ✅ Scheduled sweep + cleanup on Chrome startup
-- ✅ Optional LocalStorage / IndexedDB / cache cleanup — free, no premium tier, gated by just-in-time Chrome permission
-- ✅ Cross-device whitelist sync via Chrome's `storage.sync`
+- ✅ Scheduled sweep + cleanup on browser startup
+- ✅ Optional LocalStorage / IndexedDB / cache cleanup — free, no premium tier, gated by just-in-time browser permission
+- ✅ Cross-device whitelist sync via your browser's `storage.sync`
 - ✅ Daily counter badge on the toolbar icon
 - ✅ Right-click "Whitelist this site"
 - ✅ Keyboard shortcuts: <kbd>Alt+Shift+C</kbd> toggle, <kbd>Alt+Shift+W</kbd> whitelist, <kbd>Alt+Shift+X</kbd> force clean
@@ -87,7 +87,7 @@ CookieMaid does **not** read page content, browsing history, or any user data be
 
 - **Closing a tab runs a store-wide sweep (on by default, like Cookie AutoDelete).** When a tab closes, cookies for every site with no open tab and not on your whitelist are cleared — third-party trackers and partitioned (CHIPS) cookies included. **Side effect:** you get signed out of any non-whitelisted site once its tabs are closed, so whitelist anything you want to stay logged into. The whitelist matcher is suffix-based: whitelisting `google.com` protects `mail.google.com` and `accounts.google.com` automatically.
 - **Prefer surgical cleanup?** Turn off **Also remove third-party cookies** in Settings. Closing a tab then removes only the closed site's own cookies plus any partitioned cookies scoped to it, leaving other sites alone.
-- **Configurable grace period for the sweep.** It runs after a short delay (default 10s, adjustable from Immediately to 2 minutes) so a tab you reopen by accident keeps its cookies, and bulk tab closes coalesce into one sweep.
+- **Configurable cleanup grace period.** Tab-close and navigation cleanups wait for a short delay (default 10s, adjustable from Immediately to 2 minutes) — regardless of the third-party cookie setting — so a tab you reopen by accident keeps its cookies.
 - **Brave / non-Chrome Chromium browsers:** sync uses the host browser's own account (Brave Sync, etc.) rather than Google's. Settings still sync within that ecosystem.
 
 ## Verifying the store build

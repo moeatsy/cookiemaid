@@ -2,7 +2,9 @@ import { test, expect } from './fixtures.js';
 
 const reset = (d, extra = {}) => d.setSync({
   enabled: true, whitelist: [], whitelistExact: [], greylist: {},
-  enableCookieRules: false, cookieRules: {}, ...extra,
+  enableCookieRules: false, cookieRules: {},
+  cleanOnTabClose: true, cleanOnNavigation: false, cleanThirdParty: true, cleanupDelaySeconds: 10,
+  ...extra,
 });
 
 test('ccTLD (.co.uk): wildlist covers host + subdomain, sibling registrable cleaned', async ({ driver }) => {
@@ -179,4 +181,132 @@ test('EXACT whitelist of a parent protects its cookies when cleaning a subdomain
 
   expect(await driver.getCookie('https://edition.cnn.com/', 'local'), 'subdomain cookie cleaned').toBeNull();
   expect(await driver.getCookie('https://cnn.com/', 'shared'), 'exact-whitelisted parent cookie kept').toBeTruthy();
+});
+
+test('grace period applies with cleanThirdParty=false: waits on tab close, keeps unrelated sites', async ({ driver, context }) => {
+  await reset(driver, { cleanOnTabClose: true, cleanThirdParty: false, cleanupDelaySeconds: 2 });
+  await context.route('https://grace-close.test/**', route =>
+    route.fulfill({ body: '<html>grace</html>', contentType: 'text/html' }));
+
+  const tab = await context.newPage();
+  await tab.goto('https://grace-close.test/');
+  await driver.setCookie('https://grace-close.test/', 'sid', '1');
+  await driver.setCookie('https://unrelated-grace.test/', 'sid', '1');
+
+  await tab.close();
+
+  // Still inside the 2s grace period — cookie must NOT be nuked immediately.
+  await driver.page.waitForTimeout(600);
+  expect(await driver.getCookie('https://grace-close.test/', 'sid'), 'kept during grace period').toBeTruthy();
+
+  // Once the grace period elapses, the closed site's cookie is removed.
+  await expect.poll(
+    () => driver.getCookie('https://grace-close.test/', 'sid'),
+    { timeout: 5000 },
+  ).toBeNull();
+
+  // Surgical mode (cleanThirdParty=false) must still spare unrelated sites.
+  expect(await driver.getCookie('https://unrelated-grace.test/', 'sid'), 'unrelated site untouched').toBeTruthy();
+});
+
+test('grace period with cleanThirdParty=false: reopening the closed tab within the window keeps cookies', async ({ driver, context }) => {
+  await reset(driver, { cleanOnTabClose: true, cleanOnNavigation: false, cleanThirdParty: false, cleanupDelaySeconds: 2 });
+  await context.route('https://grace-reopen.test/**', route =>
+    route.fulfill({ body: '<html>reopen</html>', contentType: 'text/html' }));
+  await context.route('https://grace-after-reopen.test/**', route =>
+    route.fulfill({ body: '<html>elsewhere</html>', contentType: 'text/html' }));
+
+  const tab = await context.newPage();
+  await tab.goto('https://grace-reopen.test/');
+  await driver.setCookie('https://grace-reopen.test/', 'sid', '1');
+
+  // Accidental close, then reopen within the 2s window.
+  await tab.close();
+  await driver.page.waitForTimeout(400);
+  const reopened = await context.newPage();
+  await reopened.goto('https://grace-reopen.test/');
+
+  // Navigating away after reopen (with cleanOnNavigation=false) must not let the
+  // stale tab-close timer wipe the site either.
+  await reopened.goto('https://grace-after-reopen.test/');
+  await driver.page.waitForTimeout(2200);
+  expect(await driver.getCookie('https://grace-reopen.test/', 'sid'), 'reopening canceled the pending cleanup').toBeTruthy();
+
+  await reset(driver, { cleanOnTabClose: false });
+  await reopened.close();
+});
+
+test('grace period with cleanThirdParty=false: closing multiple sites cleans all of them', async ({ driver, context }) => {
+  await reset(driver, { cleanOnTabClose: true, cleanThirdParty: false, cleanupDelaySeconds: 2 });
+  await context.route('https://grace-multi-a.test/**', route =>
+    route.fulfill({ body: '<html>a</html>', contentType: 'text/html' }));
+  await context.route('https://grace-multi-b.test/**', route =>
+    route.fulfill({ body: '<html>b</html>', contentType: 'text/html' }));
+
+  const tabA = await context.newPage();
+  await tabA.goto('https://grace-multi-a.test/');
+  const tabB = await context.newPage();
+  await tabB.goto('https://grace-multi-b.test/');
+  await driver.setCookie('https://grace-multi-a.test/', 'sid', '1');
+  await driver.setCookie('https://grace-multi-b.test/', 'sid', '1');
+  await driver.setCookie('https://grace-multi-other.test/', 'sid', '1');
+
+  await tabA.close();
+  await driver.page.waitForTimeout(300);
+  await tabB.close();
+
+  await driver.page.waitForTimeout(400);
+  expect(await driver.getCookie('https://grace-multi-a.test/', 'sid'), 'site A kept during grace period').toBeTruthy();
+  expect(await driver.getCookie('https://grace-multi-b.test/', 'sid'), 'site B kept during grace period').toBeTruthy();
+
+  await expect.poll(
+    () => driver.getCookie('https://grace-multi-a.test/', 'sid'),
+    { timeout: 5000 },
+  ).toBeNull();
+  await expect.poll(
+    () => driver.getCookie('https://grace-multi-b.test/', 'sid'),
+    { timeout: 5000 },
+  ).toBeNull();
+  expect(await driver.getCookie('https://grace-multi-other.test/', 'sid'), 'unrelated site untouched').toBeTruthy();
+});
+
+test('grace period = 0 with cleanThirdParty=false cleans immediately on tab close', async ({ driver, context }) => {
+  await reset(driver, { cleanOnTabClose: true, cleanThirdParty: false, cleanupDelaySeconds: 0 });
+  await context.route('https://grace-zero.test/**', route =>
+    route.fulfill({ body: '<html>zero</html>', contentType: 'text/html' }));
+
+  const tab = await context.newPage();
+  await tab.goto('https://grace-zero.test/');
+  await driver.setCookie('https://grace-zero.test/', 'sid', '1');
+
+  await tab.close();
+
+  await expect.poll(
+    () => driver.getCookie('https://grace-zero.test/', 'sid'),
+    { timeout: 1500 },
+  ).toBeNull();
+});
+
+test('grace period applies to cleanOnNavigation with cleanThirdParty=false', async ({ driver, context }) => {
+  await reset(driver, { cleanOnTabClose: false, cleanOnNavigation: true, cleanThirdParty: false, cleanupDelaySeconds: 2 });
+  await context.route('https://grace-nav-a.test/**', route =>
+    route.fulfill({ body: '<html>a</html>', contentType: 'text/html' }));
+  await context.route('https://grace-nav-b.test/**', route =>
+    route.fulfill({ body: '<html>b</html>', contentType: 'text/html' }));
+
+  const tab = await context.newPage();
+  await tab.goto('https://grace-nav-a.test/');
+  await driver.setCookie('https://grace-nav-a.test/', 'sid', '1');
+
+  await tab.goto('https://grace-nav-b.test/');
+
+  await driver.page.waitForTimeout(600);
+  expect(await driver.getCookie('https://grace-nav-a.test/', 'sid'), 'kept during navigation grace period').toBeTruthy();
+
+  await expect.poll(
+    () => driver.getCookie('https://grace-nav-a.test/', 'sid'),
+    { timeout: 5000 },
+  ).toBeNull();
+
+  await tab.close();
 });
