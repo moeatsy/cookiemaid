@@ -1,5 +1,9 @@
+import { MULTI_SUFFIXES } from './lib/registrable-domain.js';
+import { normalizeDomainInput, isValidDomain } from './lib/domains.js';
+
 const TARGET_DOMAINS = 3;
 let added = [];
+let initialPreloaded = [];
 
 const els = {
   input: document.getElementById('domain-input'),
@@ -15,6 +19,7 @@ const els = {
   enableLaterBtn: document.getElementById('enable-later'),
   finishBtn: document.getElementById('finish-btn'),
   doneWhitelist: document.getElementById('done-whitelist'),
+  doneState: document.getElementById('done-state'),
 };
 
 function init() {
@@ -41,6 +46,7 @@ function init() {
       cleanLocalStorage: false,
       cleanIndexedDB: false,
       cleanCache: false,
+      cleanServiceWorkers: false,
     });
     goStep(3);
   });
@@ -54,11 +60,12 @@ function init() {
   });
   els.enableLaterBtn.addEventListener('click', closeWelcomeTab);
 
-  // Preload existing whitelist (if user reopens welcome via chrome://extensions reload).
-  // Don't slice — earlier versions capped at 6 here, but that meant clicking
-  // "Continue" on a re-visited welcome page silently truncated a larger list.
+  // Preload existing whitelist (if user reopens welcome via reload).
+  // Remember what was preloaded so removing an entry in Step 1 actually removes
+  // it when committing, instead of unioning it back in.
   chrome.storage.sync.get('whitelist').then(({ whitelist = [] }) => {
-    if (whitelist.length) {
+    if (Array.isArray(whitelist) && whitelist.length) {
+      initialPreloaded = [...whitelist];
       added = [...whitelist];
       render();
     }
@@ -68,15 +75,15 @@ function init() {
 }
 
 function addFromInput() {
-  const raw = els.input.value.trim().toLowerCase();
-  if (!raw) return;
-  let domain = raw;
-  if (/^https?:\/\//.test(raw)) {
-    try { domain = new URL(raw).hostname; } catch {}
-  }
-  domain = domain.replace(/^www\./, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
-  if (!domain || !/\./.test(domain)) {
+  const domain = normalizeDomainInput(els.input.value);
+  if (!domain) return;
+  if (!isValidDomain(domain)) {
     els.input.setCustomValidity('Use a domain like example.com');
+    els.input.reportValidity();
+    return;
+  }
+  if (MULTI_SUFFIXES.has(domain)) {
+    els.input.setCustomValidity(`“${domain}” is a public suffix — add a specific domain like example.${domain}`);
     els.input.reportValidity();
     return;
   }
@@ -137,12 +144,17 @@ function renderProgress() {
 }
 
 async function commitWhitelist() {
-  if (!added.length) return;
-  const { whitelist = [] } = await chrome.storage.sync.get('whitelist');
-  const set = new Set(whitelist);
-  for (const d of added) set.add(d);
-  const next = [...set].slice(0, 500);
-  await chrome.storage.sync.set({ whitelist: next });
+  // Funnel mutations through background.js so welcome shares serializeWrite,
+  // planAddWildcard coverage/pruning, public-suffix checks, and byte budgets.
+  const removed = initialPreloaded.filter(d => !added.includes(d));
+  for (const d of removed) {
+    await chrome.runtime.sendMessage({ action: 'remove-whitelist', hostname: d, exact: true });
+  }
+  for (const d of added) {
+    if (initialPreloaded.includes(d)) continue;
+    await chrome.runtime.sendMessage({ action: 'add-whitelist', hostname: d });
+  }
+  initialPreloaded = [...added];
 }
 
 async function requestBrowsingData() {
@@ -154,11 +166,12 @@ async function requestBrowsingData() {
     const granted = await chrome.permissions.request({ permissions: ['browsingData'] });
     if (granted) {
       // Default to LocalStorage only — that's what the perm-card promises.
-      // Users can opt into IndexedDB/cache cleanup in Settings.
+      // Users can opt into IndexedDB/cache/service-worker cleanup in Settings.
       await chrome.storage.sync.set({
         cleanLocalStorage: true,
         cleanIndexedDB: false,
         cleanCache: false,
+        cleanServiceWorkers: false,
       });
       els.permResult.className = 'perm-result success';
       els.permResult.textContent = 'Granted. Moving on…';
@@ -168,6 +181,7 @@ async function requestBrowsingData() {
         cleanLocalStorage: false,
         cleanIndexedDB: false,
         cleanCache: false,
+        cleanServiceWorkers: false,
       });
       els.permResult.className = 'perm-result danger';
       els.permResult.textContent = 'No worries — cookies only is the safe default.';
@@ -187,8 +201,13 @@ async function goStep(n) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 
   if (n === 3) {
-    const { whitelist = [] } = await chrome.storage.sync.get('whitelist');
-    els.doneWhitelist.textContent = String(whitelist.length);
+    const { whitelist = [], whitelistExact = [], enabled } = await chrome.storage.sync.get(['whitelist', 'whitelistExact', 'enabled']);
+    const total = new Set([
+      ...(Array.isArray(whitelist) ? whitelist : []),
+      ...(Array.isArray(whitelistExact) ? whitelistExact : []),
+    ]).size;
+    els.doneWhitelist.textContent = String(total);
+    if (els.doneState) els.doneState.textContent = enabled === true ? 'ON' : 'OFF';
     requestAnimationFrame(() => els.finishBtn.focus());
   } else if (n === 2) {
     requestAnimationFrame(() => els.grantBd.focus());

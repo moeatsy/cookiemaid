@@ -1,4 +1,6 @@
 import { MULTI_SUFFIXES } from './lib/registrable-domain.js';
+import { normalizeDomainInput, isValidDomain } from './lib/domains.js';
+import { sanitizeSyncConfig, sanitizeLocalConfig } from './lib/config-sanitize.js';
 
 const SYNC_BOOL = ['cleanOnTabClose', 'cleanOnNavigation', 'cleanOnStartup', 'cleanThirdParty', 'cleanLocalStorage', 'cleanIndexedDB', 'cleanCache', 'cleanServiceWorkers'];
 const SYNC_NUM  = ['scheduledCleanupMinutes', 'greylistDurationDays', 'cleanupDelaySeconds'];
@@ -233,6 +235,7 @@ function labelForReason(reason) {
 }
 
 function showBdBanner(el, kind, text) {
+  clearTimeout(bannerHideTimer);
   el.classList.remove('hidden', 'danger', 'success');
   if (kind) el.classList.add(kind);
   el.replaceChildren(document.createTextNode(text));
@@ -245,6 +248,7 @@ function autoHideBanner(el, ms) {
 }
 
 async function refreshBrowsingDataStatus() {
+  clearTimeout(bannerHideTimer);
   const has = await chrome.permissions.contains({ permissions: ['browsingData'] });
   const banner = document.getElementById('bd-status');
   if (has) {
@@ -595,19 +599,16 @@ function buildRuleAdder(domain) {
 
 async function addRuleDomainFromInput() {
   const input = document.getElementById('new-rule-domain');
-  const raw = input.value.trim().toLowerCase();
-  if (!raw) return;
-  let domain = raw;
-  if (/^https?:\/\//.test(raw)) { try { domain = new URL(raw).hostname; } catch {} }
-  domain = domain.replace(/^www\./, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
-  if (!domain || !/\./.test(domain)) {
+  const domain = normalizeDomainInput(input.value);
+  if (!domain) return;
+  if (!isValidDomain(domain)) {
     input.setCustomValidity('Use a domain like example.com');
     input.reportValidity();
     return;
   }
   input.setCustomValidity('');
   const resp = await chrome.runtime.sendMessage({ action: 'rule-add-domain', domain });
-  const result = resp?.result;
+  const result = resp?.ok ? resp.result : null;
   if (result === 'added') { input.value = ''; flashSaved(`Added ${domain}`); return; }
   if (result === 'duplicate') { input.value = ''; return; }
   if (result === 'full') {
@@ -615,7 +616,7 @@ async function addRuleDomainFromInput() {
     input.reportValidity();
     return;
   }
-  // 'invalid' | undefined — surface rather than falsely report "Added".
+  // 'invalid' | null — surface rather than falsely report "Added".
   input.setCustomValidity('Use a domain like example.com');
   input.reportValidity();
 }
@@ -696,33 +697,25 @@ function entryRow(domain, onRemove, suffix = '') {
 
 async function addWhitelistFromInput() {
   const input = document.getElementById('new-whitelist');
-  const raw = input.value.trim().toLowerCase();
-  if (!raw) return;
-  let domain = raw;
-  if (/^https?:\/\//.test(raw)) {
-    try { domain = new URL(raw).hostname; } catch {}
-  }
-  domain = domain.replace(/^www\./, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
-  if (!domain || !/\./.test(domain)) {
+  const domain = normalizeDomainInput(input.value);
+  if (!domain) return;
+  if (!isValidDomain(domain)) {
     input.setCustomValidity('Use a domain like example.com');
     input.reportValidity();
     return;
   }
-  // Reject a bare public suffix (co.uk, com.au, github.io, …). Whitelisting one
-  // would cover every unrelated site under it — the same footgun the popup/menu
-  // avoid by never offering a suffix as the "whole domain". Only the recognized
-  // multi-part suffixes are caught (single-label TLDs already fail the dot test).
-  if (MULTI_SUFFIXES.has(domain)) {
+  // Scope choice: "Whole site" → wildcard entry (host + subdomains);
+  // "This host only" → exact entry.
+  const exact = document.getElementById('new-whitelist-scope')?.value === 'exact';
+  // Reject a bare public suffix (co.uk, com.au, github.io, …) for wildcard
+  // entries. Trailing dots are already stripped by normalizeDomainInput so
+  // "co.uk." can't slip past this guard.
+  if (!exact && MULTI_SUFFIXES.has(domain)) {
     input.setCustomValidity(`“${domain}” is a public suffix — add a specific domain like example.${domain}`);
     input.reportValidity();
     return;
   }
   input.setCustomValidity('');
-
-  // Scope choice: "Whole site" → wildcard entry (host + subdomains, as before);
-  // "This host only" → exact entry, same as the popup's caret option — so
-  // first-time setups can add exact entries without visiting each site.
-  const exact = document.getElementById('new-whitelist-scope')?.value === 'exact';
 
   // Add via the background (shared serializeWrite queue). The list re-renders
   // from the storage.onChanged listener once the write lands.
@@ -730,24 +723,33 @@ async function addWhitelistFromInput() {
     action: exact ? 'add-whitelist-exact' : 'add-whitelist',
     hostname: domain,
   });
-  const result = resp?.result;
+  const result = resp?.ok ? resp.result : null;
+  if (result === 'added') {
+    input.value = '';
+    flashSaved(exact ? `Whitelisted ${domain} — this host only` : `Whitelisted ${domain}`);
+    return;
+  }
   if (result === 'duplicate') {
     input.value = '';
     return;
   }
   if (result === 'covered') {
-    // A broader parent entry already protects this host — nothing added.
     input.value = '';
     flashSaved(`${domain} is already covered by a broader entry`);
     return;
   }
   if (result === 'full') {
-    input.setCustomValidity('Whitelist is full (500 max). Remove an entry first.');
+    input.setCustomValidity('Whitelist storage is full. Remove an entry first.');
     input.reportValidity();
     return;
   }
-  input.value = '';
-  flashSaved(exact ? `Whitelisted ${domain} — this host only` : `Whitelisted ${domain}`);
+  if (result === 'public-suffix') {
+    input.setCustomValidity(`“${domain}” is a public suffix — add a specific domain like example.${domain}`);
+    input.reportValidity();
+    return;
+  }
+  input.setCustomValidity('Use a domain like example.com');
+  input.reportValidity();
 }
 
 async function exportConfig() {
@@ -789,14 +791,38 @@ function importConfig() {
       const text = await file.text();
       const data = JSON.parse(text);
       if (typeof data !== 'object' || data === null) throw new Error('bad shape');
-      const sync = data._format === 'cookieflush-config-v1' && data.sync ? data.sync : data;
-      const local = data._format === 'cookieflush-config-v1' && data.local ? data.local : null;
-      if (!confirm('Import will replace your current whitelist, greylist, settings, and log. Continue?')) return;
-      await chrome.storage.sync.clear();
-      await chrome.storage.sync.set(sanitizeSync(sync));
-      if (local) {
-        await chrome.storage.local.clear();
-        await chrome.storage.local.set(sanitizeLocal(local));
+      const rawSync = data._format === 'cookieflush-config-v1' && data.sync ? data.sync : data;
+      const rawLocal = data._format === 'cookieflush-config-v1' && data.local ? data.local : null;
+      const nextSync = sanitizeSyncConfig(rawSync);
+      const nextLocal = rawLocal ? sanitizeLocalConfig(rawLocal) : null;
+      if (!confirm('Import will replace your current whitelist, greylist, and settings. Continue?')) return;
+
+      // Safe transactional replace: snapshot existing sync storage, write the
+      // sanitized config FIRST, and only remove obsolete keys after the write
+      // succeeds. If sync.set() throws (e.g. quota), restore the snapshot so
+      // existing user data is never destroyed.
+      const prevSync = await chrome.storage.sync.get(null);
+      try {
+        if (Object.keys(nextSync).length) {
+          await chrome.storage.sync.set(nextSync);
+        }
+        const obsoleteKeys = Object.keys(prevSync).filter(k => !(k in nextSync));
+        if (obsoleteKeys.length) {
+          await chrome.storage.sync.remove(obsoleteKeys);
+        }
+      } catch (err) {
+        try {
+          await chrome.storage.sync.clear();
+          if (Object.keys(prevSync).length) await chrome.storage.sync.set(prevSync);
+        } catch {}
+        throw err;
+      }
+
+      // Merge sanitized local stats/log WITHOUT clearing unrelated local state
+      // (preserves rating-widget state, dayKey, and existing log when importing
+      // a privacy-redacted export that omits deletionLog).
+      if (nextLocal && Object.keys(nextLocal).length) {
+        await chrome.storage.local.set(nextLocal);
       }
       location.reload();
     } catch (e) {
@@ -804,86 +830,6 @@ function importConfig() {
     }
   };
   input.click();
-}
-
-function sanitizeSync(obj) {
-  const out = {};
-  if (!obj || typeof obj !== 'object') return out;
-  for (const k of [...SYNC_BOOL, 'enabled', 'enableCookieRules']) {
-    if (typeof obj[k] === 'boolean') out[k] = obj[k];
-  }
-  for (const k of SYNC_NUM) {
-    if (Number.isFinite(obj[k])) out[k] = obj[k];
-  }
-  // RFC-1035 caps DNS names at 253 chars; anything longer in an imported
-  // file is either junk or a layout-breaking probe, so drop it.
-  const isValidDomain = (d) => typeof d === 'string' && d.length > 0 && d.length <= 253 && /\./.test(d);
-  // 500 domains × ~12 bytes ≈ 6 KB, leaving room within chrome.storage.sync's
-  // 8 KB/key limit. A 5000 cap would silently break the next sync.set().
-  if (Array.isArray(obj.whitelist)) {
-    out.whitelist = obj.whitelist.filter(isValidDomain).slice(0, 500);
-  }
-  if (Array.isArray(obj.whitelistExact)) {
-    out.whitelistExact = obj.whitelistExact.filter(isValidDomain).slice(0, 500);
-  }
-  if (obj.greylist && typeof obj.greylist === 'object' && !Array.isArray(obj.greylist)) {
-    const grey = {};
-    // Cap expiry at 1 year in the future — anything past that is either
-    // junk from a crafted import or a year-9999 timestamp that nothing
-    // honors anyway. Past timestamps are dropped (greylist semantics).
-    const maxExp = Date.now() + 365 * 86400 * 1000;
-    const now = Date.now();
-    for (const [d, exp] of Object.entries(obj.greylist)) {
-      if (!isValidDomain(d)) continue;
-      if (!Number.isFinite(exp)) continue;
-      if (exp <= now || exp > maxExp) continue;
-      grey[d] = exp;
-    }
-    out.greylist = grey;
-  }
-  // Cookie rules: mirror the background writers' caps (50 domains × 20 rules,
-  // 64-char names) AND the ~7 KB serialized budget so an imported file can't
-  // blow past chrome.storage.sync's 8 KB/key limit or smuggle malformed entries
-  // past the cleanup engine.
-  if (obj.cookieRules && typeof obj.cookieRules === 'object' && !Array.isArray(obj.cookieRules)) {
-    const cr = {};
-    let domains = 0;
-    for (const [d, list] of Object.entries(obj.cookieRules)) {
-      if (domains >= 50) break;
-      // '*' is the reserved global-rules bucket; every other key must be a domain.
-      if ((d !== GLOBAL_KEY && !isValidDomain(d)) || !Array.isArray(list)) continue;
-      const rules = [];
-      for (const r of list) {
-        if (rules.length >= 20) break;
-        if (!r || typeof r.name !== 'string') continue;
-        const name = r.name.trim();
-        if (!name || name.length > 64 || /[\s;=]/.test(name)) continue;
-        if (rules.some(x => x.name.toLowerCase() === name.toLowerCase())) continue;
-        rules.push({ name, keep: !!r.keep });
-      }
-      const candidate = { ...cr, [d]: rules };
-      // UTF-8 bytes, not String.length — the storage.sync 8 KB/item quota is bytes.
-      if (new TextEncoder().encode(JSON.stringify(candidate)).length > 7000) break;
-      cr[d] = rules;
-      domains++;
-    }
-    out.cookieRules = cr;
-  }
-  return out;
-}
-function sanitizeLocal(obj) {
-  const out = {};
-  if (!obj || typeof obj !== 'object') return out;
-  if (Array.isArray(obj.deletionLog)) {
-    out.deletionLog = obj.deletionLog
-      .filter(e => e && typeof e === 'object'
-        && typeof e.domain === 'string' && e.domain.length > 0 && e.domain.length <= 253
-        && Number.isFinite(e.timestamp) && Number.isFinite(e.count))
-      .slice(0, 200);
-  }
-  if (Number.isFinite(obj.totalCleaned)) out.totalCleaned = obj.totalCleaned;
-  if (Number.isFinite(obj.cleanedToday)) out.cleanedToday = obj.cleanedToday;
-  return out;
 }
 
 // === Save indicator ===

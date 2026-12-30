@@ -24,6 +24,8 @@ const els = {
 let state = {
   enabled: true,
   hostname: null,
+  tabId: null,
+  incognito: false,
   whitelist: [],
   whitelistExact: [],
   greylist: {},
@@ -62,7 +64,8 @@ async function init() {
   els.toggle.checked = state.enabled;
   document.body.classList.toggle('is-disabled', !state.enabled);
   setStatNum(els.totalCleaned, local.totalCleaned || 0, 'cookies cleaned total');
-  setStatNum(els.whitelistCount, state.whitelist.length, 'sites whitelisted');
+  const totalWhitelisted = new Set([...state.whitelist, ...state.whitelistExact]).size;
+  setStatNum(els.whitelistCount, totalWhitelisted, 'sites whitelisted');
 
   els.toggle.addEventListener('change', onToggleChange);
 
@@ -81,6 +84,8 @@ async function init() {
 }
 
 function resolveSite(tab) {
+  state.tabId = Number.isInteger(tab?.id) ? tab.id : null;
+  state.incognito = !!tab?.incognito;
   if (!tab?.url) { state.isInternal = true; return; }
   let u;
   try { u = new URL(tab.url); } catch { state.isInternal = true; return; }
@@ -223,15 +228,21 @@ function bindActions() {
         // the host. The caret menu is for the exact-host option.
         const target = state.whitelistTarget || state.hostname;
         const ok = await addWhitelist(target);
-        if (ok === 'duplicate') {
+        if (ok === 'added') {
+          announce(`Whitelisted ${target}`);
+        } else if (ok === 'duplicate') {
           announce(`${target} is already whitelisted`);
         } else if (ok === 'covered') {
           announce(`${target} is already covered by a broader whitelist entry`);
         } else if (ok === 'full') {
-          announce(`Whitelist is full (500 max). Open Settings to remove one.`);
+          announce('Whitelist is full. Open Settings to remove an entry first.');
+          return;
+        } else if (ok === 'public-suffix') {
+          announce(`${target} is a public suffix — use "Only ${state.hostname}" from the menu instead.`);
           return;
         } else {
-          announce(`Whitelisted ${target}`);
+          announce(`Couldn't whitelist ${target}`);
+          return;
         }
       } else if (action === 'remove-whitelist') {
         const removed = await removeWhitelist(state.hostname);
@@ -255,18 +266,25 @@ function bindActions() {
     if (state.isInternal || !host) return;
     try {
       const ok = exact ? await addWhitelistExact(host) : await addWhitelist(host);
-      if (ok === 'duplicate') {
+      if (ok === 'added') {
+        announce(`Whitelisted ${host}${scopeNote}`);
+      } else if (ok === 'duplicate') {
         announce(`${host} is already whitelisted`);
       } else if (ok === 'covered') {
         announce(`${host} is already covered by a broader whitelist entry`);
       } else if (ok === 'full') {
-        announce('Whitelist is full (500 max). Open Settings to remove one.');
+        announce('Whitelist is full. Open Settings to remove an entry first.');
+        return;
+      } else if (ok === 'public-suffix') {
+        announce(`${host} is a public suffix and cannot be wildcard-whitelisted.`);
         return;
       } else {
-        announce(`Whitelisted ${host}${scopeNote}`);
+        announce(`Couldn't whitelist ${host}`);
+        return;
       }
     } catch (e) {
       announce(`Couldn't save — ${e?.message || 'error'}`);
+      return;
     }
     window.close();
   };
@@ -305,7 +323,11 @@ function bindActions() {
     if (state.isInternal || !state.hostname) return;
     try {
       if (action === 'greylist') {
-        await chrome.runtime.sendMessage({ action: 'add-greylist', hostname: state.hostname });
+        const resp = await chrome.runtime.sendMessage({ action: 'add-greylist', hostname: state.hostname });
+        if (!resp?.ok || resp?.result !== 'added') {
+          announce(`Couldn't greylist ${state.hostname}`);
+          return;
+        }
         announce(`Greylisted ${state.hostname}`);
       } else {
         await removeGreylist(state.hostname);
@@ -327,7 +349,12 @@ function bindActions() {
     els.primary.disabled = true;
     els.greyBtn.disabled = true;
     try {
-      const resp = await chrome.runtime.sendMessage({ action: 'force-clean', hostname: state.hostname });
+      const resp = await chrome.runtime.sendMessage({
+        action: 'force-clean',
+        hostname: state.hostname,
+        incognito: state.incognito,
+        tabId: state.tabId,
+      });
       const count = resp?.count ?? 0;
       els.cleanBtn.classList.remove('loading');
       // Visible feedback before auto-close: the popup vanishing before the user
@@ -344,6 +371,11 @@ function bindActions() {
         announce(`${state.hostname} is whitelisted — nothing was cleaned`);
         els.status.className = 'pill neutral';
         els.status.textContent = 'SKIPPED (WHITELISTED)';
+        setTimeout(() => window.close(), 1100);
+      } else if (state.isGrey) {
+        announce(`${state.hostname} is greylisted — nothing was cleaned`);
+        els.status.className = 'pill neutral';
+        els.status.textContent = 'SKIPPED (GREYLISTED)';
         setTimeout(() => window.close(), 1100);
       } else {
         announce(`Nothing to clean for ${state.hostname}`);
@@ -389,7 +421,11 @@ function bindActions() {
     els.greyBtn.disabled = true;
     els.cleanBtn.disabled = true;
     try {
-      const resp = await chrome.runtime.sendMessage({ action: 'force-clean-all' });
+      const resp = await chrome.runtime.sendMessage({
+        action: 'force-clean-all',
+        incognito: state.incognito,
+        tabId: state.tabId,
+      });
       const count = resp?.count ?? 0;
       els.cleanAllBtn.classList.remove('loading');
       if (count > 0) {
@@ -428,13 +464,13 @@ async function onToggleChange(e) {
 // context-menu / keyboard / synced-device write and lose one of the updates.
 async function addWhitelist(host) {
   const resp = await chrome.runtime.sendMessage({ action: 'add-whitelist', hostname: host });
-  return resp?.result || 'added';
+  return resp?.ok ? (resp.result || 'error') : 'error';
 }
 
 // Exact-scope variant — protects only `host`, not its subdomains.
 async function addWhitelistExact(host) {
   const resp = await chrome.runtime.sendMessage({ action: 'add-whitelist-exact', hostname: host });
-  return resp?.result || 'added';
+  return resp?.ok ? (resp.result || 'error') : 'error';
 }
 
 // Returns the actually-removed entry (which may be a parent domain) or null.

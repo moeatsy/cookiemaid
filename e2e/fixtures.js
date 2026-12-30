@@ -62,17 +62,29 @@ class Driver {
   setSync(obj) {
     return this.page.evaluate(o => new Promise(r => chrome.storage.sync.set(o, () => r(true))), obj);
   }
+  getLocal(keys) {
+    return this.page.evaluate(k => new Promise(r => chrome.storage.local.get(k, r)), keys);
+  }
+  setLocal(obj) {
+    return this.page.evaluate(o => new Promise(r => chrome.storage.local.set(o, () => r(true))), obj);
+  }
+  getSession(keys) {
+    return this.page.evaluate(k => new Promise(r => chrome.storage.session.get(k, r)), keys);
+  }
   setCookie(url, name, value) {
     return this.page.evaluate(([u, n, v]) =>
       new Promise(r => chrome.cookies.set({ url: u, name: n, value: v }, r)), [url, name, value]);
   }
-  // Full chrome.cookies.set details (e.g. an explicit parent `domain`).
+  // Full chrome.cookies.set details (e.g. an explicit parent `domain` or `partitionKey`).
   setCookieRaw(details) {
     return this.page.evaluate(d => new Promise(r => chrome.cookies.set(d, r)), details);
   }
   getCookie(url, name) {
     return this.page.evaluate(([u, n]) =>
       new Promise(r => chrome.cookies.get({ url: u, name: n }, c => r(c))), [url, name]);
+  }
+  getCookieRaw(details) {
+    return this.page.evaluate(d => new Promise(r => chrome.cookies.get(d, c => r(c))), details);
   }
 }
 

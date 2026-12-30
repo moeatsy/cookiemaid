@@ -78,8 +78,20 @@ const CASES = [
   ['192.168.1.1', null],      // IPv4-ish (no known suffix)
   ['xn--80ak6aa92e.com', 'xn--80ak6aa92e.com'], // punycode label under .com
 
-  // --- apex on a known suffix is its OWN registrable (host === eTLD+1) ---
-  ['github.io', 'github.io'], // 'io' is a SIMPLE tld → treated as example.io shape
+  // --- bare multi-label public suffixes whose TLD is in SIMPLE_TLDS → null ---
+  ['github.io', null],
+  ['vercel.app', null],
+  ['com.pl', null],
+  ['gov.pl', null],
+  ['gob.es', null],
+  ['gov.gr', null],
+  ['com.ru', null],
+
+  // --- newly covered SLD public suffixes under flat ccTLDs ---
+  ['agency.gov.pl', 'agency.gov.pl'],
+  ['sub.agency.gov.pl', 'agency.gov.pl'],
+  ['ministry.gob.es', 'ministry.gob.es'],
+  ['portal.gov.gr', 'portal.gov.gr'],
 ];
 
 test('registrableDomain matrix across all domain shapes', () => {

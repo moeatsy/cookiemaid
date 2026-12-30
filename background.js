@@ -1,7 +1,13 @@
 import './lib/rating-widget.js';
-import { registrableDomain } from './lib/registrable-domain.js';
+import { registrableDomain, MULTI_SUFFIXES } from './lib/registrable-domain.js';
 import { isHostWhitelisted, planAddWildcard, planAddExact, planRemove } from './lib/whitelist.js';
-import { stripWww, safeHostname } from './lib/domains.js';
+import {
+  stripWww,
+  httpHostname,
+  isValidDomain,
+  normalizeDomainInput,
+  storageOrigins,
+} from './lib/domains.js';
 import { cookiePartitionSite, cookieGoverningHost, isFirstPartyPartitioned } from './lib/cookies.js';
 import { GLOBAL_RULES_KEY, rulesForHost, ruleVerdict } from './lib/cookie-rules.js';
 import {
@@ -12,6 +18,15 @@ import {
   partitionDue,
   nextDelayMs,
 } from './lib/pending-cleanups.js';
+import {
+  SYNC_ITEM_MAX_BYTES,
+  COOKIE_RULES_MAX_BYTES,
+  WHITELIST_MAX_ENTRIES,
+  GREYLIST_MAX_ENTRIES,
+  COOKIE_RULES_MAX_DOMAINS,
+  COOKIE_RULES_MAX_PER_DOMAIN,
+  utf8JsonBytes,
+} from './lib/config-sanitize.js';
 
 // === STORAGE LAYOUT ===
 // storage.sync  — settings + whitelist + greylist (cross-device, low write rate)
@@ -46,13 +61,6 @@ const LOCAL_DEFAULTS = {
 };
 
 const LOG_MAX_ENTRIES = 200;
-// chrome.storage.sync caps a single key at ~8 KB. Each greylist entry is
-// roughly 30–40 bytes (domain + expiry timestamp), so 150 entries stay
-// comfortably within the limit.
-const GREYLIST_MAX_ENTRIES = 150;
-// Whitelist domains are ~12–25 bytes each; 500 keeps the key well under 8 KB
-// and matches the import sanitizer. Enforced at every write site.
-const WHITELIST_MAX_ENTRIES = 500;
 const BADGE_DISABLED_COLOR = '#dc2626';
 
 // === RATING WIDGET ===
@@ -81,7 +89,7 @@ async function maybeShowRating(tabId) {
     if (!globalThis.RatingWidget) return;
     let id = tabId;
     if (!id) {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       id = tab?.id;
     }
     if (!id) return;
@@ -90,33 +98,8 @@ async function maybeShowRating(tabId) {
 }
 
 // === UTILS ===
-// stripWww / safeHostname live in lib/domains.js (imported above) so they can be
-// unit-tested and reused by the cookie/whitelist modules.
-
-// Origin-keyed storage (service workers, Cache API, IndexedDB, LocalStorage,
-// FileSystem) is NOT cookie-keyed. chrome.browsingData.remove({origins}) matches
-// each origin EXACTLY — no www-folding, no subdomain rollup. Cookies, by
-// contrast, are keyed by registrable domain, so a `.google.com` cookie tells us
-// nothing about the `https://www.google.com` origin that actually holds the
-// service worker, and a `.vivaldi.net` cookie can't point us at
-// `https://forum.vivaldi.net`. Clearing storage for the folded host therefore
-// silently misses the real origin (the bug Stian reported). For every host we
-// know was touched we expand to its bare, www., and as-seen forms in both
-// schemes; the most reliable origins come from the REAL tab hostnames captured
-// at close/navigation time (see pendingStorageHosts), which carry the subdomain.
-function storageOrigins(hosts) {
-  const out = new Set();
-  for (const raw of hosts) {
-    const host = (raw || '').replace(/^\./, '');
-    if (!host) continue;
-    const bare = stripWww(host);
-    for (const h of new Set([host, bare, 'www.' + bare])) {
-      out.add(`https://${h}`);
-      out.add(`http://${h}`);
-    }
-  }
-  return [...out];
-}
+// stripWww / httpHostname / isValidDomain / storageOrigins live in lib/domains.js
+// (imported above) so they can be unit-tested and reused across the extension.
 
 // Maps the user's storage toggles to chrome.browsingData data types. "Cache"
 // covers the HTTP cache (cache), the Cache API service workers use (cacheStorage),
@@ -186,28 +169,12 @@ async function getSyncSettings() {
   return merged;
 }
 
-// Cached so hot cleanup paths don't await chrome.permissions on every cookie.
-// Kept in sync via chrome.permissions.onAdded / onRemoved listeners below.
-// `bdReady` is the in-flight first refresh — callers await it once on the
-// hot path so the first cleanup after SW wake doesn't silently skip
-// browsingData with a stale `false`.
-let hasBrowsingDataCached = false;
-let bdReady = null;
-async function refreshBrowsingDataCache() {
-  try { hasBrowsingDataCached = await chrome.permissions.contains({ permissions: ['browsingData'] }); }
-  catch { hasBrowsingDataCached = false; }
-}
-bdReady = refreshBrowsingDataCache();
-if (chrome.permissions?.onAdded) {
-  chrome.permissions.onAdded.addListener(() => { bdReady = refreshBrowsingDataCache(); });
-  chrome.permissions.onRemoved.addListener(() => { bdReady = refreshBrowsingDataCache(); });
-}
+// Called once per cleanup (only when a storage toggle is enabled and there are
+// origins to clear), so querying chrome.permissions.contains directly avoids
+// any risk of a stale permission cache across Chromium forks.
 async function hasBrowsingData() {
-  // Capture the current bdReady into a local so a concurrent permissions
-  // event reassigning bdReady can't swap the promise out from under us.
-  const ready = bdReady;
-  if (ready) { try { await ready; } catch {} }
-  return hasBrowsingDataCached;
+  try { return await chrome.permissions.contains({ permissions: ['browsingData'] }); }
+  catch { return false; }
 }
 
 // === INSTALL / UPDATE ===
@@ -239,7 +206,9 @@ chrome.runtime.onInstalled.addListener(async (details) => {
 
   await ensureContextMenus();
   await rescheduleAlarm();
-  await scheduleDailyReset();
+  // Clear any legacy midnight daily-reset alarm (the badge no longer shows a
+  // daily counter; rolloverDayIfNeeded still runs inline inside logDeletion).
+  await chrome.alarms.clear('daily-reset').catch(() => {});
   await updateBadge();
   await refreshVisibleActionIcons();
   await refreshWhitelistMenuForActiveTab();
@@ -313,7 +282,7 @@ async function ensureContextMenus() {
 // re-derives the target from the actually-clicked tab, so a stale title can
 // never whitelist the wrong host.
 async function updateWhitelistMenu(url) {
-  const host = stripWww(safeHostname(url || '') || '');
+  const host = stripWww(httpHostname(url || '') || '');
   const reg = host ? (registrableDomain(host) || host) : '';
   // Whitelist membership (wildcard OR exact) — NOT isWhitelisted, which also
   // counts greylist; "Remove from whitelist" must map to an actual entry.
@@ -321,7 +290,7 @@ async function updateWhitelistMenu(url) {
   if (host) {
     try {
       const { whitelist = [], whitelistExact = [] } = await chrome.storage.sync.get(['whitelist', 'whitelistExact']);
-      onWhitelist = whitelist.some(w => host === w || host.endsWith('.' + w)) ||
+      onWhitelist = (Array.isArray(whitelist) && whitelist.some(w => host === w || host.endsWith('.' + w))) ||
                     (Array.isArray(whitelistExact) && whitelistExact.includes(host));
     } catch {}
   }
@@ -360,7 +329,7 @@ async function refreshWhitelistMenuForActiveTab() {
 chrome.runtime.onStartup.addListener(async () => {
   await ensureContextMenus();
   await rescheduleAlarm();
-  await scheduleDailyReset();
+  await chrome.alarms.clear('daily-reset').catch(() => {});
   await rolloverDayIfNeeded();
   await updateBadge();
   await refreshVisibleActionIcons();
@@ -384,82 +353,136 @@ chrome.runtime.onStartup.addListener(async () => {
 // Survives SW sleep via chrome.storage.session (in-memory, cleared at browser
 // restart — exactly the lifetime we want). The in-process Map is the hot
 // path; the session-storage mirror is the rehydration source after the SW is
-// terminated mid-session. Without it, the first onRemoved after wake fires
-// with no hostname and silently skips the cleanup.
+// terminated mid-session.
+//
+// Critical MV3 hydration discipline:
+//   • Listeners that wake a suspended SW (onRemoved, onUpdated) can run BEFORE
+//     chrome.storage.session.get resolves. They await `sessionTabCacheReady`
+//     when needed and read from `sessionTabCacheSnapshot` so the first tab
+//     close or navigation after SW sleep never silently misses its hostname.
+//   • persistTabCache() never overwrites chrome.storage.session before
+//     `sessionTabCacheLoaded` is true, preventing an unhydrated empty Map from
+//     clobbering the persisted tab cache.
 
-const tabUrlCache = new Map();
+const tabUrlCache = new Map();       // tabId -> { host: string, incognito: boolean }
 const SESSION_TAB_CACHE_KEY = 'tabUrlCache';
+let sessionTabCacheLoaded = false;
+let sessionTabCacheSnapshot = {};
+let tabCacheDirty = false;
+const liveTouchedTabIds = new Set();
+const removedTabIds = new Set();
 
-// Real (subdomain-precise) hostnames of tabs that closed or navigated away and
-// are awaiting a debounced third-party sweep. The sweep deletes cookies keyed by
-// registrable domain, which can't reconstruct the exact origin a service worker
-// or Cache/FileSystem entry lives under (www.google.com, forum.vivaldi.net), so
-// we stash the real hostnames here and clear their storage directly — even when
-// the site set no first-party cookie to delete. Persisted to session storage so
-// the backstop alarm (which may run in a freshly-woken SW) still sees them.
+function normalizeTabEntry(entry) {
+  if (!entry) return null;
+  if (typeof entry === 'string') return { host: entry, incognito: false };
+  if (typeof entry === 'object' && typeof entry.host === 'string' && entry.host) {
+    return { host: entry.host, incognito: !!entry.incognito };
+  }
+  return null;
+}
+
+// Real (subdomain-precise) hostnames of regular-profile tabs that closed or
+// navigated away and are awaiting a debounced third-party sweep. Persisted and
+// serialized via chrome.storage.session so a SW wake mid-grace-period never
+// overwrites previously queued hosts with an empty in-memory Set.
 const pendingStorageHosts = new Set();
 const SESSION_PENDING_HOSTS_KEY = 'pendingStorageHosts';
+let pendingHostsLoaded = false;
+let pendingHostsQueue = Promise.resolve();
 
-function persistPendingHosts() {
+function serializePendingHosts(fn) {
+  const next = pendingHostsQueue.then(fn, fn);
+  pendingHostsQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+async function ensurePendingHostsLoaded() {
+  if (pendingHostsLoaded) return;
+  pendingHostsLoaded = true;
   if (!chrome.storage?.session) return;
-  chrome.storage.session.set({ [SESSION_PENDING_HOSTS_KEY]: [...pendingStorageHosts] }).catch(() => {});
+  try {
+    const stored = await chrome.storage.session.get(SESSION_PENDING_HOSTS_KEY);
+    const arr = stored[SESSION_PENDING_HOSTS_KEY];
+    if (Array.isArray(arr)) {
+      for (const h of arr) if (typeof h === 'string' && h) pendingStorageHosts.add(h);
+    }
+  } catch {}
 }
 
-function queueStorageHost(host) {
+async function persistPendingHosts() {
+  if (!chrome.storage?.session) return;
+  try {
+    await chrome.storage.session.set({ [SESSION_PENDING_HOSTS_KEY]: [...pendingStorageHosts] });
+  } catch {}
+}
+
+async function queueStorageHost(host) {
   if (!host) return;
-  pendingStorageHosts.add(host);
-  persistPendingHosts();
+  await serializePendingHosts(async () => {
+    await ensurePendingHostsLoaded();
+    pendingStorageHosts.add(host);
+    await persistPendingHosts();
+  });
 }
 
-// Returns and clears every queued hostname, merging the in-memory set with the
-// session-storage mirror (the two diverge when the SW was suspended between the
-// queueing event and the sweep).
+// Returns and clears every queued hostname, hydrated safely across SW sleep.
 async function drainPendingHosts() {
-  const merged = new Set(pendingStorageHosts);
-  if (chrome.storage?.session) {
-    try {
-      const stored = await chrome.storage.session.get(SESSION_PENDING_HOSTS_KEY);
-      const arr = stored[SESSION_PENDING_HOSTS_KEY];
-      if (Array.isArray(arr)) for (const h of arr) if (typeof h === 'string') merged.add(h);
-    } catch {}
-  }
-  pendingStorageHosts.clear();
-  if (chrome.storage?.session) chrome.storage.session.set({ [SESSION_PENDING_HOSTS_KEY]: [] }).catch(() => {});
-  return [...merged];
+  return serializePendingHosts(async () => {
+    await ensurePendingHostsLoaded();
+    const out = [...pendingStorageHosts];
+    pendingStorageHosts.clear();
+    await persistPendingHosts();
+    return out;
+  });
 }
 
-// chrome.storage.session is in-memory and cheap; no setTimeout-based
-// debounce so we never lose the last write to SW suspension. Writes are
-// bounded by tab open/close/nav rate, which is fine.
 function persistTabCache() {
   if (!chrome.storage?.session) return;
+  if (!sessionTabCacheLoaded) { tabCacheDirty = true; return; }
+  tabCacheDirty = false;
   const obj = {};
-  for (const [id, host] of tabUrlCache) obj[id] = host;
+  for (const [id, entry] of tabUrlCache) obj[id] = entry;
   chrome.storage.session.set({ [SESSION_TAB_CACHE_KEY]: obj }).catch(() => {});
 }
 
-(async function primeTabCache() {
+// Stage 1: hydrate from chrome.storage.session without pruning yet, so an
+// onRemoved / onUpdated event that woke the SW can read the closed/previous
+// tab's hostname reliably.
+const sessionTabCacheReady = (async () => {
   try {
     if (chrome.storage?.session) {
       const stored = await chrome.storage.session.get(SESSION_TAB_CACHE_KEY);
       const cached = stored[SESSION_TAB_CACHE_KEY];
       if (cached && typeof cached === 'object') {
-        for (const [id, host] of Object.entries(cached)) {
+        for (const [id, rawEntry] of Object.entries(cached)) {
           const numId = Number(id);
-          if (Number.isInteger(numId) && typeof host === 'string') tabUrlCache.set(numId, host);
+          const entry = normalizeTabEntry(rawEntry);
+          if (!Number.isInteger(numId) || !entry) continue;
+          sessionTabCacheSnapshot[numId] = entry;
+          if (!liveTouchedTabIds.has(numId) && !removedTabIds.has(numId)) {
+            tabUrlCache.set(numId, entry);
+          }
         }
       }
     }
+  } catch {}
+  sessionTabCacheLoaded = true;
+  if (tabCacheDirty) persistTabCache();
+})();
+
+// Stage 2: reconcile with live tabs (fill missing tabs, drop tabs that closed
+// in an earlier SW generation) once session hydration has completed.
+(async function primeTabCache() {
+  try {
+    await sessionTabCacheReady;
     const tabs = await chrome.tabs.query({});
     const liveIds = new Set();
     for (const t of tabs) {
       liveIds.add(t.id);
-      const h = t.url ? safeHostname(t.url) : null;
-      if (h) tabUrlCache.set(t.id, h);
+      if (removedTabIds.has(t.id)) continue;
+      const h = httpHostname(t.url || t.pendingUrl || '');
+      if (h) tabUrlCache.set(t.id, { host: h, incognito: !!t.incognito });
     }
-    // Drop entries for tabs that no longer exist (SW slept across a tab
-    // close — the onRemoved event was already delivered to the previous SW
-    // generation, but the cache survived).
     for (const id of [...tabUrlCache.keys()]) {
       if (!liveIds.has(id)) tabUrlCache.delete(id);
     }
@@ -470,9 +493,16 @@ function persistTabCache() {
 // === TAB EVENTS ===
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  const hostname = tabUrlCache.get(tabId);
+  let entry = tabUrlCache.get(tabId);
   tabUrlCache.delete(tabId);
+  removedTabIds.add(tabId);
+  if (!entry && !sessionTabCacheLoaded) {
+    await sessionTabCacheReady;
+    entry = sessionTabCacheSnapshot[tabId];
+  }
   persistTabCache();
+  const hostname = entry?.host;
+  const incognito = !!entry?.incognito;
   if (!hostname) return;
 
   const settings = await getSyncSettings();
@@ -484,11 +514,10 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     // and isn't whitelisted — catching the non-partitioned third-party cookies
     // the per-domain path can't reach. Debounced (see scheduleSweep).
     // Remember the EXACT origin so the sweep can clear its service worker /
-    // Cache / FileSystem storage, which the cookie-keyed sweep can't locate.
-    // Only when a storage toggle is on — otherwise the queue would grow all
-    // session with nothing ever draining it.
-    if (anyStorageToggleOn(settings)) queueStorageHost(hostname);
-    await scheduleSweep('tab-close-sweep');
+    // Cache / FileSystem storage (regular profile only — browsingData does not
+    // scope to Incognito origins).
+    if (!incognito && anyStorageToggleOn(settings)) await queueStorageHost(hostname);
+    await scheduleSweep('tab-close-sweep', { incognito });
     return;
   }
 
@@ -496,14 +525,16 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   // any partitioned (CHIPS) cookies scoped to it — honoring the same cleanup
   // grace period so an accidental tab close gives you time to reopen it.
   const target = stripWww(hostname);
-  await scheduleDomainCleanup(target, hostname, tabId);
+  await scheduleDomainCleanup(target, hostname, tabId, incognito);
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
   if (tab?.id == null) return;
-  const h = safeHostname(tab.url || tab.pendingUrl || '');
+  const h = httpHostname(tab.url || tab.pendingUrl || '');
   if (h) {
-    tabUrlCache.set(tab.id, h);
+    liveTouchedTabIds.add(tab.id);
+    removedTabIds.delete(tab.id);
+    tabUrlCache.set(tab.id, { host: h, incognito: !!tab.incognito });
     persistTabCache();
   }
 });
@@ -517,14 +548,16 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   // cleanOnNavigation.
   if (!info.url) return;
 
-  // Capture prevHost and update tabUrlCache SYNCHRONOUSLY before any await:
-  // otherwise a fast tab close (onRemoved) arriving while updateActionIcon /
-  // updateWhitelistMenu are still in flight would read an empty cache entry
-  // and silently skip cleanup.
-  const prevHost = tabUrlCache.get(tabId);
-  const newHost = safeHostname(info.url);
+  // Capture prevEntry and update tabUrlCache SYNCHRONOUSLY before any await:
+  // otherwise a fast tab close (onRemoved) arriving while async work is in
+  // flight would read an empty cache entry and silently skip cleanup.
+  let prevEntry = tabUrlCache.get(tabId);
+  const newHost = httpHostname(info.url);
+  const incognito = !!tab?.incognito;
   if (newHost) {
-    tabUrlCache.set(tabId, newHost);
+    liveTouchedTabIds.add(tabId);
+    removedTabIds.delete(tabId);
+    tabUrlCache.set(tabId, { host: newHost, incognito });
     persistTabCache();
   }
 
@@ -542,21 +575,26 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   // checking that this tab hasn't already closed so an in-flight onUpdated
   // can never cancel a cleanup queued by a fast onRemoved of the same tab.
   const newTarget = stripWww(newHost);
-  await cancelPendingDomainCleanup(newTarget, () => tabUrlCache.has(tabId));
+  await cancelPendingDomainCleanup(newTarget, incognito, () => tabUrlCache.has(tabId));
 
   const settings = await getSyncSettings();
   if (!settings.enabled || !settings.cleanOnNavigation) return;
 
+  if (!prevEntry && !sessionTabCacheLoaded) {
+    await sessionTabCacheReady;
+    prevEntry = sessionTabCacheSnapshot[tabId];
+  }
+  const prevHost = prevEntry?.host;
   if (!prevHost) return;
   const prevTarget = stripWww(prevHost);
   if (prevTarget === newTarget) return;
 
   if (settings.cleanThirdParty) {
     // Domain changed; sweep all non-open, non-whitelisted cookies. Remember the
-    // exact origin we left so the sweep can clear its origin-keyed storage (only
-    // when a storage toggle is on — see the tab-close handler).
-    if (anyStorageToggleOn(settings)) queueStorageHost(prevHost);
-    await scheduleSweep('tab-close-sweep');
+    // exact origin we left so the sweep can clear its origin-keyed storage
+    // (regular profile only).
+    if (!incognito && anyStorageToggleOn(settings)) await queueStorageHost(prevHost);
+    await scheduleSweep('tab-close-sweep', { incognito });
     return;
   }
 
@@ -564,7 +602,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   // honoring the cleanup grace period. Pass the real previous hostname so
   // origin-keyed storage (service workers, Cache, etc.) is cleared under the
   // exact origin, not the www-stripped registrable domain.
-  await scheduleDomainCleanup(prevTarget, prevHost, tabId);
+  await scheduleDomainCleanup(prevTarget, prevHost, tabId, incognito);
 });
 
 // === ALARMS ===
@@ -576,16 +614,17 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   } else if (alarm.name === 'pending-cleanup') {
     // Backstop for scheduleSweep's in-memory timer: if the service worker was
     // suspended before the timer fired, this alarm runs the sweep instead.
-    if (pendingSweepTimer) { clearTimeout(pendingSweepTimer); pendingSweepTimer = null; }
-    await sweepNonOpenCookies('tab-close-sweep');
+    if (pendingSweepTimers.regular) { clearTimeout(pendingSweepTimers.regular); pendingSweepTimers.regular = null; }
+    await sweepNonOpenCookies('tab-close-sweep', { incognito: false });
+  } else if (alarm.name === 'pending-cleanup-incognito') {
+    if (pendingSweepTimers.incognito) { clearTimeout(pendingSweepTimers.incognito); pendingSweepTimers.incognito = null; }
+    await sweepNonOpenCookies('tab-close-sweep', { incognito: true });
   } else if (alarm.name === PENDING_DOMAIN_ALARM) {
     // Backstop for scheduleDomainCleanup's in-memory timer after SW suspension.
     await flushDueDomainCleanups();
   } else if (alarm.name === 'daily-reset') {
-    await rolloverDayIfNeeded();
-    await updateBadge();
-    // Reschedule for the next local midnight (DST-safe — see scheduleDailyReset).
-    await scheduleDailyReset();
+    // Legacy alarm cleanup (no longer scheduled).
+    await chrome.alarms.clear('daily-reset').catch(() => {});
   }
 });
 
@@ -601,17 +640,6 @@ async function rescheduleAlarm() {
   }
 }
 
-async function scheduleDailyReset() {
-  // Fire at the next local midnight. We don't use periodInMinutes:1440 —
-  // a fixed 24h period drifts across DST transitions (badge resets an
-  // hour off twice a year). Instead the alarm handler reschedules itself
-  // for the next local midnight each time it fires.
-  const next = new Date();
-  next.setHours(24, 0, 0, 0);
-  await chrome.alarms.clear('daily-reset');
-  try { await chrome.alarms.create('daily-reset', { when: next.getTime() }); } catch {}
-}
-
 async function rolloverDayIfNeeded() {
   const today = todayKey();
   const { dayKey = '' } = await chrome.storage.local.get('dayKey');
@@ -620,24 +648,47 @@ async function rolloverDayIfNeeded() {
   }
 }
 
-// === TAB QUERIES ===
+// === TAB & STORE QUERIES ===
 
-// Extract normalized hostnames for both a tab's committed URL and its
+// Resolve the cookie store matching a tab or incognito context. Returns null
+// when targeting Incognito and no Incognito store is alive anymore (last
+// Incognito window already closed and browser wiped it), so we never fall back
+// to cleaning the regular profile's cookies by mistake.
+async function resolveStoreId(tabId = null, incognito = false) {
+  try {
+    const stores = await chrome.cookies.getAllCookieStores();
+    if (tabId != null) {
+      const hit = stores.find(s => Array.isArray(s.tabIds) && s.tabIds.includes(tabId));
+      if (hit) return hit.id;
+    }
+    if (incognito) {
+      const inc = stores.find(s => s.id !== '0');
+      return inc ? inc.id : null;
+    }
+    return stores.find(s => s.id === '0')?.id || '0';
+  } catch {
+    return incognito ? null : '0';
+  }
+}
+
+// Extract normalized http(s) hostnames for both a tab's committed URL and its
 // pendingUrl (e.g. a tab being reopened via Ctrl+Shift+T before the server
 // responds) so a still-loading reopened tab is already treated as open.
 function tabHosts(tab) {
   const out = [];
-  const u = stripWww(safeHostname(tab.url || '') || '');
+  const u = stripWww(httpHostname(tab.url || '') || '');
   if (u) out.push(u);
-  const p = stripWww(safeHostname(tab.pendingUrl || '') || '');
+  const p = stripWww(httpHostname(tab.pendingUrl || '') || '');
   if (p && p !== u) out.push(p);
   return out;
 }
 
-async function isHostnameStillOpen(target, excludeTabId = null) {
+async function isHostnameStillOpen(target, excludeTabId = null, incognito = false) {
   if (!target) return false;
+  const inc = !!incognito;
   const tabs = await chrome.tabs.query({});
   return tabs.some(t => {
+    if (!!t.incognito !== inc) return false;
     if (excludeTabId != null && t.id === excludeTabId) return false;
     return tabHosts(t).some(h => h === target || h.endsWith('.' + target));
   });
@@ -668,78 +719,56 @@ async function cleanCookiesForDomain(target, realHost = target, opts = {}) {
   // a whitelisted site.
   if (whitelisted && !ruleList) return 0;
 
-  // Three sources, each catching cookies the others miss:
-  //
-  // 1. unpart — chrome.cookies.getAll({domain:D}) returns cookies whose domain is
-  //    D OR a subdomain of D (NOT parents — verified against Chrome). So to
-  //    reach the whole site for an includeParent clean of a subdomain, we query
-  //    the registrable domain (cnn.com) instead of target (edition.cnn.com) —
-  //    that covers the shared parent cookies AND every sibling host; the delete
-  //    loop below spares whitelisted/keep-ruled hosts and hosts open in another
-  //    tab. Non-includeParent callers keep the narrow target query.
-  // 2. partByDomain — getAll defaults to unpartitioned only; passing
-  //    partitionKey:{} also returns partitioned (CHIPS) cookies. Same query
-  //    domain as #1. (This call also re-returns the unpartitioned set; the
-  //    `seen` dedup below collapses the overlap.)
-  // 3. partBySite — partitioned (CHIPS) cookies stored UNDER target's partition,
-  //    regardless of host: an embedded youtube.com cookie set while browsing
-  //    target, plus target's own first-party partitioned cookies. We do NOT query
-  //    this by partition string. Chrome keys partitions by SITE (scheme+eTLD+1),
-  //    so target='app.example.com' actually lives under 'https://example.com';
-  //    a literal getAll({topLevelSite:`https://${target}`}) would match nothing
-  //    for subdomains, and deriving the site from a host needs the Public Suffix
-  //    List. Instead we enumerate every partitioned cookie, read its REAL
-  //    topLevelSite, and keep those whose partition site the closed host belongs
-  //    to (target is that site or a subdomain of it). They exist only in target's
-  //    top-level context, and target is NOT whitelisted (early return above), so
-  //    the whole partition is deleted — we deliberately do NOT spare a whitelisted
-  //    host: whitelisting youtube.com protects youtube's own context, not a
-  //    youtube cookie partitioned under a non-whitelisted site.
-  // includeParent → widen the query to the registrable domain so parent cookies
-  // are actually returned (getAll doesn't walk upward). Falls back to target when
-  // the suffix can't be resolved.
-  const queryDomain = includeParent ? (registrableDomain(target) || target) : target;
-  const [unpart, partByDomain, allPartitioned] = await Promise.all([
-    chrome.cookies.getAll({ domain: queryDomain }),
-    chrome.cookies.getAll({ domain: queryDomain, partitionKey: {} }).catch(() => []),
-    chrome.cookies.getAll({ partitionKey: {} }).catch(() => []),
-  ]);
-  const partBySite = allPartitioned.filter(c => {
-    const p = cookiePartitionSite(c);            // '' for unpartitioned → dropped
-    return p && (target === p || target.endsWith('.' + p));
-  });
+  const incognito = !!opts.incognito;
+  const storeId = opts.storeId !== undefined
+    ? opts.storeId
+    : await resolveStoreId(opts.tabId ?? null, incognito);
+  if (!storeId) return 0;
 
-  // "Open tab wins" guard for the manual whole-site clean: a cookie host is
-  // spared when some open tab lives under it but OUTSIDE the site being
-  // cleaned. Covers both shared parent cookies (`.cnn.com` while a sibling
-  // money.cnn.com tab is open — deleting them would break that live session)
-  // and sibling hosts themselves (an open money.cnn.com tab keeps its own
-  // cookies). Tabs on the target itself don't count — the user is explicitly
-  // cleaning that site while it's open. Only built for includeParent.
-  let openHosts = null;
-  if (includeParent) {
-    openHosts = new Set();
-    for (const t of await chrome.tabs.query({})) {
-      const h = stripWww(safeHostname(t.url) || '');
-      if (h) openHosts.add(h);
-    }
+  // Two sources, scoped strictly to `storeId`:
+  //
+  // 1. unpart — unpartitioned cookies for queryDomain and its subdomains.
+  //    includeParent widens queryDomain to the registrable domain so manual
+  //    "Clean now" also reaches shared parent cookies and sibling hosts.
+  // 2. allPartitioned — every cookie in this store with partitionKey:{}. We
+  //    NEVER blindly enqueue cookies by domain across foreign partitions: a
+  //    youtube.com cookie partitioned under whosampled.com belongs to
+  //    whosampled.com, NOT youtube.com. Instead we keep ONLY partitioned
+  //    cookies whose REAL partition site belongs to target's site.
+  const queryDomain = includeParent ? (registrableDomain(target) || target) : target;
+  const [unpart, allPartitioned] = await Promise.all([
+    chrome.cookies.getAll({ domain: queryDomain, storeId }),
+    chrome.cookies.getAll({ partitionKey: {}, storeId }).catch(() => []),
+  ]);
+
+  // "Open tab wins" guard scoped to the same incognito context:
+  //   • hostOpenOutsideTarget(host) — open tab at/under `host` that is NOT on
+  //     `target` (protects shared parent cookies, siblings, and shared parent
+  //     CHIPS partitions when another tab on the site is still live).
+  //   • hasOpenTabForSubdomain(sub) — open tab at/under strict subdomain `sub`
+  //     (protects an open `mail.google.com` tab during manual clean of `google.com`).
+  const openHosts = new Set();
+  for (const t of await chrome.tabs.query({})) {
+    if (!!t.incognito !== incognito) continue;
+    for (const h of tabHosts(t)) openHosts.add(h);
   }
-  const hostOpenOutsideTarget = (host) => !!openHosts && [...openHosts].some(h =>
-    (h === host || h.endsWith('.' + host)) &&      // open tab under this host
-    h !== target && !h.endsWith('.' + target));    // ...but not the site being cleaned
+  const hostOpenOutsideTarget = (host) => [...openHosts].some(h =>
+    (h === host || h.endsWith('.' + host)) &&
+    h !== target && !h.endsWith('.' + target));
+  const hasOpenTabForSubdomain = (sub) => [...openHosts].some(h =>
+    h === sub || h.endsWith('.' + sub));
 
   const seen = new Set();
   const queue = [];   // { c, mode }
-  // mode 'first-party' — cookies reached via the domain query: target's own,
-  //                      plus (includeParent) the parent + sibling hosts of the
-  //                      whole site. The delete loop classifies each one.
-  // mode 'partition'   — every cookie under target's partition, host-agnostic.
+  // mode 'first-party' — unpartitioned cookies for the site AND first-party
+  //                      partitioned cookies under this site's partition.
+  // mode 'partition'   — cross-site (tracker/embed) cookies partitioned under
+  //                      target's site.
   const enqueue = (c, mode) => {
     const bareDomain = c.domain.replace(/^\./, '');
     if (mode === 'first-party' && !includeParent) {
       // Automatic (tab-close/nav) callers keep the narrow surgical scope: the
-      // target host and its subdomains only. (The narrow query already
-      // guarantees this; kept as a guard.)
+      // target host and its subdomains only.
       if (bareDomain !== target && !bareDomain.endsWith('.' + target)) return;
     }
     const pk = c.partitionKey ? JSON.stringify(c.partitionKey) : '';
@@ -748,86 +777,101 @@ async function cleanCookiesForDomain(target, realHost = target, opts = {}) {
     seen.add(key);
     queue.push({ c, mode });
   };
-  for (const c of unpart) enqueue(c, 'first-party');
-  for (const c of partByDomain) enqueue(c, 'first-party');
-  for (const c of partBySite) enqueue(c, 'partition');
+
+  for (const c of unpart) {
+    if (!c.partitionKey) enqueue(c, 'first-party');
+  }
+
+  for (const c of allPartitioned) {
+    const p = cookiePartitionSite(c); // '' for unpartitioned → skipped
+    if (!p) continue;
+    const belongsToSite = p === target || target.endsWith('.' + p) || (includeParent && p === queryDomain);
+    if (!belongsToSite) continue;
+    // When cleaning a subdomain (`old.reddit.com`), the CHIPS partition is
+    // shared at the parent site (`reddit.com`). Do NOT wipe that shared
+    // partition if `reddit.com` is whitelisted or another tab (`www.reddit.com`)
+    // is still open on it.
+    if (p !== target && (isWhitelisted(p, settings) || hostOpenOutsideTarget(p))) continue;
+    if (isFirstPartyPartitioned(c, p)) {
+      enqueue(c, 'first-party');
+    } else {
+      enqueue(c, 'partition');
+    }
+  }
 
   let deletedCount = 0;
   // Hosts whose first-party cookies we actually deleted — their origin-keyed
-  // storage is cleared below (matches the sweep's touchedHosts). Deep-subdomain
-  // origins (lightning.cnn.com) are only reachable this way; realHost/target
-  // alone can't name them.
+  // storage is cleared below (regular profile only, never for whitelisted hosts).
   const touchedHosts = new Set([realHost, target]);
   for (const { c, mode } of queue) {
     const bareDomain = c.domain.replace(/^\./, '');
+    const gov = stripWww(bareDomain);
+    let clearHostStorage = false;
     if (mode === 'partition') {
       // A cross-site cookie partitioned under target — an embedded tracker — is
-      // never spared by a name rule (a keep-rule must not shield a tracker),
-      // mirroring the crossSite short-circuit in the sweep/clean-all paths:
-      //   • whitelisted target  → kept (same as the pre-rules early return)
-      //   • non-whitelisted      → deleted with the rest of the partition
+      // never spared by a name rule (a keep-rule must not shield a tracker):
+      //   • whitelisted target  → kept
+      //   • non-whitelisted     → deleted with the rest of the partition
       if (whitelisted) continue;
     } else {
-      // First-party classification. Fold www like cookieGoverningHost does:
-      // a `.www.cnn.com` cookie left behind by a redirect is governed by
-      // cnn.com, i.e. it's a PARENT cookie while cleaning edition.cnn.com.
-      const gov = stripWww(bareDomain);
-      const selfOrSub = bareDomain === target || bareDomain.endsWith('.' + target);
-      const parent = !selfOrSub && (target.endsWith('.' + bareDomain) || target.endsWith('.' + gov));
-      if (selfOrSub || parent) {
-        // Per-cookie rules use TARGET's rule list for the parent copies too, so
-        // a keep-rule for e.g. cf_clearance still shields the `.cnn.com` copy.
-        // A parent host that is itself whitelisted — including an EXACT entry,
-        // which doesn't make isWhitelisted(target) true for this subdomain —
-        // is kept: cleaning edition.cnn.com must not wipe a whitelisted cnn.com.
-        if (parent && isWhitelisted(bareDomain, settings)) continue;
-        if (parent && hostOpenOutsideTarget(gov)) continue;
-        // Whitelisted target: only delete what an explicit delete-rule names.
-        // Non-whitelisted: delete everything except explicit keep-rules.
-        // (ruleList is null when the feature is off → verdict null → default path.)
+      // First-party classification: exact self, strict subdomain, parent, or
+      // sibling (manual whole-site clean only).
+      const isSelf = gov === target;
+      const isSub = !isSelf && gov.endsWith('.' + target);
+      const isParent = !isSelf && !isSub && (target.endsWith('.' + bareDomain) || target.endsWith('.' + gov));
+      if (isSelf) {
         const verdict = ruleVerdict(c.name, ruleList);
         if (whitelisted ? verdict !== 'delete' : verdict === 'keep') continue;
+        clearHostStorage = !whitelisted;
+      } else if (isSub) {
+        // Strict subdomain of target (e.g. `mail.google.com` while cleaning
+        // `google.com`): governed by its OWN whitelist, its OWN cookie rules,
+        // and any open tab on it — never wipe whitelisted/open subdomains.
+        if (whitelisted) continue;
+        if (hasOpenTabForSubdomain(gov)) continue;
+        if (!shouldDeleteFirstParty(c.name, gov, settings)) continue;
+        clearHostStorage = !isWhitelisted(gov, settings);
+      } else if (isParent) {
+        // Shared parent cookie (`.cnn.com` while cleaning `edition.cnn.com`).
+        // Spared if the parent itself is whitelisted (including EXACT entries)
+        // or shared with another open sibling tab; otherwise target's rules apply.
+        if (isWhitelisted(bareDomain, settings) || isWhitelisted(gov, settings)) continue;
+        if (hostOpenOutsideTarget(gov)) continue;
+        const verdict = ruleVerdict(c.name, ruleList);
+        if (whitelisted ? verdict !== 'delete' : verdict === 'keep') continue;
+        clearHostStorage = !whitelisted;
       } else {
-        // Sibling host within the same site (manual whole-site clean only —
-        // the narrow callers never enqueue these). Governed by its OWN host:
-        // its own whitelist entry / keep-rules decide, and an open tab on it
-        // keeps its session alive. A whitelisted target's manual clean stays a
-        // narrow rules-only pass and never widens to siblings.
+        // Sibling host within the same site (manual whole-site clean only).
         if (whitelisted) continue;
         if (hostOpenOutsideTarget(gov)) continue;
         if (!shouldDeleteFirstParty(c.name, gov, settings)) continue;
+        clearHostStorage = !isWhitelisted(gov, settings);
       }
     }
-    const url = `${c.secure ? 'https' : 'http'}://${bareDomain}${c.path}`;
+    const cookiePath = c.path && c.path.startsWith('/') ? c.path : `/${c.path || ''}`;
+    const url = `${c.secure ? 'https' : 'http'}://${bareDomain}${cookiePath}`;
     try {
       const removeArgs = { url, name: c.name, storeId: c.storeId };
       if (c.partitionKey) removeArgs.partitionKey = c.partitionKey;
       const removed = await chrome.cookies.remove(removeArgs);
       if (removed) {
         deletedCount++;
-        if (mode !== 'partition') touchedHosts.add(bareDomain);
+        if (clearHostStorage) touchedHosts.add(bareDomain);
       }
     } catch {}
   }
 
-  // browsingData cleanup (only if permission granted AND any toggle on). Skipped
-  // when the target is whitelisted: there we only deleted a few rule-named
-  // cookies, and wiping the whole origin's LocalStorage/IndexedDB/cache would
-  // nuke the login the whitelist is meant to preserve.
-  if (!whitelisted && anyStorageToggleOn(settings)) {
+  // browsingData cleanup (regular profile only — Chrome's browsingData API
+  // does not scope to Incognito origins, so running it for an Incognito tab
+  // would wipe the regular profile's storage!). Skipped when whitelisted.
+  if (!incognito && !whitelisted && anyStorageToggleOn(settings)) {
     if (await hasBrowsingData()) {
-      // storageOrigins expands each host to its bare/www. forms, so a worker
-      // registered under www.google.com is cleared even though the cookie path
-      // worked off google.com. touchedHosts seeds realHost + target and adds
-      // the host of every first-party cookie actually deleted, so a whole-site
-      // clean reaches deep-subdomain origins too (whitelisted/spared hosts are
-      // never deleted from, hence never land in the set).
-      try {
-        await chrome.browsingData.remove(
-          { origins: storageOrigins([...touchedHosts]) },
-          browsingDataTypes(settings),
-        );
-      } catch {}
+      const origins = storageOrigins([...touchedHosts]);
+      if (origins.length) {
+        try {
+          await chrome.browsingData.remove({ origins }, browsingDataTypes(settings));
+        } catch {}
+      }
     }
   }
 
@@ -843,10 +887,11 @@ async function cleanCookiesForDomain(target, realHost = target, opts = {}) {
 // deliberately don't loop beyond one retry. The returned count is the first
 // pass's (what the popup shows); the retry logs its own deletions if any.
 const MANUAL_CLEAN_SECOND_PASS_MS = 1500;
-async function manualSiteClean(target, realHost) {
-  const count = await cleanCookiesForDomain(target, realHost, { includeParent: true });
+async function manualSiteClean(target, realHost, opts = {}) {
+  const cleanOpts = { ...opts, includeParent: true };
+  const count = await cleanCookiesForDomain(target, realHost, cleanOpts);
   setTimeout(() => {
-    cleanCookiesForDomain(target, realHost, { includeParent: true }).catch(() => {});
+    cleanCookiesForDomain(target, realHost, cleanOpts).catch(() => {});
   }, MANUAL_CLEAN_SECOND_PASS_MS);
   return count;
 }
@@ -863,9 +908,9 @@ function resolveCleanupDelaySec(settings) {
 // Decoupled from cleanThirdParty: when third-party sweeping is off, closing a
 // tab (or navigating away) still honors cleanupDelaySeconds so an accidental
 // Ctrl+W doesn't wipe cookies before you can reopen the tab. Each pending
-// domain tracks its own deadline (`dueAt`) and is mirrored to
-// chrome.storage.session with a backstop alarm so MV3 service-worker
-// suspension never drops queued cleanups.
+// domain tracks its own deadline (`dueAt`) and incognito context and is
+// mirrored to chrome.storage.session with a backstop alarm so MV3 service-
+// worker suspension never drops queued cleanups.
 const SESSION_PENDING_DOMAINS_KEY = 'pendingDomainCleanups';
 const PENDING_DOMAIN_ALARM = 'pending-domain-cleanup';
 let pendingDomainCleanups = {};
@@ -915,13 +960,13 @@ function armPendingDomainTimers() {
   }).catch(() => {});
 }
 
-async function cancelPendingDomainCleanup(openHost, shouldCancel = null) {
+async function cancelPendingDomainCleanup(openHost, incognito = false, shouldCancel = null) {
   if (!openHost) return;
   if (pendingDomainsLoaded && Object.keys(pendingDomainCleanups).length === 0) return;
   await serializePendingDomains(async () => {
     if (shouldCancel && !shouldCancel()) return;
     await ensurePendingDomainsLoaded();
-    const res = cancelMatchingPending(pendingDomainCleanups, openHost);
+    const res = cancelMatchingPending(pendingDomainCleanups, openHost, incognito);
     if (!res.changed) return;
     pendingDomainCleanups = res.map;
     await persistPendingDomains();
@@ -929,30 +974,30 @@ async function cancelPendingDomainCleanup(openHost, shouldCancel = null) {
   });
 }
 
-async function scheduleDomainCleanup(target, realHost = target, excludeTabId = null) {
+async function scheduleDomainCleanup(target, realHost = target, excludeTabId = null, incognito = false) {
   if (!target) return;
   const settings = await getSyncSettings();
   if (!settings.enabled) return;
-  if (await isHostnameStillOpen(target, excludeTabId)) return;
+  if (await isHostnameStillOpen(target, excludeTabId, incognito)) return;
 
   const delaySec = resolveCleanupDelaySec(settings);
   if (delaySec === 0) {
     await serializePendingDomains(async () => {
       await ensurePendingDomainsLoaded();
-      const res = removePending(pendingDomainCleanups, target);
+      const res = removePending(pendingDomainCleanups, target, incognito);
       if (!res.changed) return;
       pendingDomainCleanups = res.map;
       await persistPendingDomains();
       armPendingDomainTimers();
     });
-    await cleanCookiesForDomain(target, realHost);
+    await cleanCookiesForDomain(target, realHost, { incognito });
     return;
   }
 
   const dueAt = Date.now() + delaySec * 1000;
   await serializePendingDomains(async () => {
     await ensurePendingDomainsLoaded();
-    pendingDomainCleanups = upsertPending(pendingDomainCleanups, target, realHost, dueAt);
+    pendingDomainCleanups = upsertPending(pendingDomainCleanups, target, realHost, dueAt, incognito);
     await persistPendingDomains();
     armPendingDomainTimers();
   });
@@ -972,87 +1017,80 @@ async function flushDueDomainCleanups() {
   const settings = await getSyncSettings();
   if (!settings.enabled) return;
 
-  for (const { target, realHost } of due) {
-    if (await isHostnameStillOpen(target)) continue;
-    await cleanCookiesForDomain(target, realHost);
+  for (const { target, realHost, incognito } of due) {
+    if (await isHostnameStillOpen(target, null, incognito)) continue;
+    await cleanCookiesForDomain(target, realHost, { incognito });
   }
 }
 
 // Re-arm any per-domain grace-period cleanups persisted before SW suspension.
 flushDueDomainCleanups().catch(() => {});
 
-// Debounced trigger for the tab-close / navigation sweep. The in-memory timer
-// gives a snappy delay while the SW is alive; the 'pending-cleanup' alarm is a
-// backstop that re-runs the sweep if the SW is suspended before the timer
-// fires (alarms clamp to ~30s minimum, so it only matters in that case).
-let pendingSweepTimer = null;
-async function scheduleSweep(tag = 'tab-close-sweep') {
+// Debounced trigger for the tab-close / navigation sweep, tracked per context
+// (regular vs Incognito) so the two never clobber each other.
+const pendingSweepTimers = { regular: null, incognito: null };
+async function scheduleSweep(tag = 'tab-close-sweep', opts = {}) {
   const settings = await getSyncSettings();
   if (!settings.enabled) return;
-  // Coalesce: a fresh trigger supersedes any pending one.
-  if (pendingSweepTimer) { clearTimeout(pendingSweepTimer); pendingSweepTimer = null; }
+  const incognito = !!opts.incognito;
+  const bucket = incognito ? 'incognito' : 'regular';
+  const alarmName = incognito ? 'pending-cleanup-incognito' : 'pending-cleanup';
+  // Coalesce: a fresh trigger supersedes any pending one in the same context.
+  if (pendingSweepTimers[bucket]) { clearTimeout(pendingSweepTimers[bucket]); pendingSweepTimers[bucket] = null; }
   const delaySec = resolveCleanupDelaySec(settings);
   if (delaySec === 0) {
-    await chrome.alarms.clear('pending-cleanup').catch(() => {});
-    await sweepNonOpenCookies(tag);
+    await chrome.alarms.clear(alarmName).catch(() => {});
+    await sweepNonOpenCookies(tag, { incognito });
     return;
   }
   const delayMs = delaySec * 1000;
-  pendingSweepTimer = setTimeout(() => {
-    pendingSweepTimer = null;
-    chrome.alarms.clear('pending-cleanup').catch(() => {});
-    sweepNonOpenCookies(tag).catch(() => {});
+  pendingSweepTimers[bucket] = setTimeout(() => {
+    pendingSweepTimers[bucket] = null;
+    chrome.alarms.clear(alarmName).catch(() => {});
+    sweepNonOpenCookies(tag, { incognito }).catch(() => {});
   }, delayMs);
   // Backstop fires only if the SW is suspended before the timer. Set it a hair
   // past the timer (and never under the ~30s alarm floor) so the timer wins
   // whenever the SW is still alive.
   try {
-    await chrome.alarms.create('pending-cleanup', { delayInMinutes: Math.max(0.5, delayMs / 60000 + 0.25) });
+    await chrome.alarms.create(alarmName, { delayInMinutes: Math.max(0.5, delayMs / 60000 + 0.25) });
   } catch {}
 }
 
 async function cleanScheduled() {
-  await sweepNonOpenCookies('scheduled-sweep');
+  await sweepNonOpenCookies('scheduled-sweep', { incognito: false });
 }
 
-// Store-wide sweep: deletes every cookie whose domain has no open tab and
-// isn't whitelisted. Shared by the scheduled alarm, the tab-close/navigation
-// triggers, and startup. `tag` labels the entry written to the activity log.
-async function sweepNonOpenCookies(tag = 'scheduled-sweep') {
+// Store-wide sweep: deletes every cookie in the target store whose domain has
+// no open tab and isn't whitelisted. Shared by the scheduled alarm, the
+// tab-close/navigation triggers, and startup.
+async function sweepNonOpenCookies(tag = 'scheduled-sweep', opts = {}) {
   const settings = await getSyncSettings();
   if (!settings.enabled) return 0;
+
+  const incognito = !!opts.incognito;
+  const storeId = opts.storeId !== undefined
+    ? opts.storeId
+    : await resolveStoreId(opts.tabId ?? null, incognito);
+  if (!storeId) return 0;
 
   const tabs = await chrome.tabs.query({});
   const openHosts = new Set();
   for (const t of tabs) {
+    if (!!t.incognito !== incognito) continue;
     for (const h of tabHosts(t)) openHosts.add(h);
   }
   const hostHasOpenTab = (host) =>
     !!host && [...openHosts].some(h => h === host || h.endsWith('.' + host));
 
-  // Two calls cover both unpartitioned and partitioned (CHIPS) cookies.
-  // getAll({partitionKey:{}}) returns BOTH partitioned and unpartitioned, so it
-  // overlaps getAll({}); dedup by identity so each cookie is removed once.
+  // Two calls cover both unpartitioned and partitioned (CHIPS) cookies in this store.
   const [unpart, part] = await Promise.all([
-    chrome.cookies.getAll({}),
-    chrome.cookies.getAll({ partitionKey: {} }).catch(() => []),
+    chrome.cookies.getAll({ storeId }),
+    chrome.cookies.getAll({ partitionKey: {}, storeId }).catch(() => []),
   ]);
   const all = unpart.concat(part);
   const seen = new Set();
 
-  // Per-cookie decision (not a single group-by-host) because a partitioned
-  // cookie's fate depends on BOTH keys:
-  //   • Cross-site partitioned (host ≠ partition site) — a third-party cookie
-  //     slipping past 3P blocking. When "remove third-party cookies" is on we
-  //     sweep it once its partition site has no open tab, REGARDLESS of whether
-  //     that site (or the cookie's own host) is whitelisted. Closing a
-  //     whitelisted site therefore still flushes the doubleclick / taboola /
-  //     rubicon junk partitioned under it, while keeping the site's own login.
-  //     The open-tab check keeps an embedded player/SSO frame alive while the
-  //     site is still open.
-  //   • Everything else (unpartitioned, or first-party partitioned where
-  //     host == site) — governed by its own host: kept if whitelisted or still
-  //     open, exactly as before.
   const toDelete = [];
   for (const c of all) {
     const bare = c.domain.replace(/^\./, '');
@@ -1062,9 +1100,14 @@ async function sweepNonOpenCookies(tag = 'scheduled-sweep') {
     seen.add(key);
 
     const site = cookiePartitionSite(c);   // '' when unpartitioned
-    if (site && settings.cleanThirdParty && !isFirstPartyPartitioned(c, site)) {
+    const isCrossSite = !!site && !isFirstPartyPartitioned(c, site);
+    if (isCrossSite) {
       if (hostHasOpenTab(site)) continue;
-      toDelete.push({ c, governing: site, firstParty: false });
+      // With 3PC removal on, sweep cross-site partitioned trackers even on a
+      // whitelisted top-level site; with 3PC removal off, respect the top-level
+      // whitelist. Never clear the top-level site's storage for a tracker.
+      if (!settings.cleanThirdParty && isWhitelisted(site, settings)) continue;
+      toDelete.push({ c, governing: site, clearStorage: false });
       continue;
     }
 
@@ -1074,50 +1117,38 @@ async function sweepNonOpenCookies(tag = 'scheduled-sweep') {
     // cookie out from under a live session. Otherwise rules + whitelist decide.
     if (hostHasOpenTab(gov)) continue;
     if (!shouldDeleteFirstParty(c.name, gov, settings)) continue;
-    toDelete.push({ c, governing: gov, firstParty: true });
+    // Never wipe origin storage (LocalStorage/IndexedDB/cache/SW) for a
+    // whitelisted site where only a per-cookie delete rule (e.g. _ga) fired.
+    toDelete.push({ c, governing: gov, clearStorage: !isWhitelisted(gov, settings) });
   }
 
   let totalDeleted = 0;
   const touchedHosts = new Set();
-  for (const { c, governing, firstParty } of toDelete) {
+  for (const { c, governing, clearStorage } of toDelete) {
     const bare = c.domain.replace(/^\./, '');
-    const url = `${c.secure ? 'https' : 'http'}://${bare}${c.path}`;
+    const cookiePath = c.path && c.path.startsWith('/') ? c.path : `/${c.path || ''}`;
+    const url = `${c.secure ? 'https' : 'http'}://${bare}${cookiePath}`;
     try {
       const removeArgs = { url, name: c.name, storeId: c.storeId };
       if (c.partitionKey) removeArgs.partitionKey = c.partitionKey;
       const removed = await chrome.cookies.remove(removeArgs);
-      // browsingData (localStorage/IndexedDB/cache) is cleared only for
-      // first-party deletions: wiping boingboing.net storage because we removed
-      // a doubleclick cookie partitioned under it would nuke a kept site's data.
-      if (removed) { totalDeleted++; if (firstParty) touchedHosts.add(governing); }
+      if (removed) { totalDeleted++; if (clearStorage) touchedHosts.add(governing); }
     } catch {}
   }
 
-  // Mirror the per-domain and full-sweep paths: if the user opted into
-  // LocalStorage / IndexedDB / cache / service-worker cleanup, scheduled sweeps
-  // must honor that too. Storage is origin-keyed, so two sources feed it:
-  //   • touchedHosts — registrable domains of first-party cookies we deleted
-  //     (folded; storageOrigins expands the www. variant).
-  //   • pendingStorageHosts — the EXACT hostnames of tabs that just closed or
-  //     navigated away. These are the only reliable source of subdomain origins
-  //     (forum.vivaldi.net, www.google.com) and let us clear a site's worker
-  //     even when it set no first-party cookie to delete.
-  if (anyStorageToggleOn(settings)) {
+  // browsingData cleanup (regular profile only).
+  if (!incognito && anyStorageToggleOn(settings)) {
     const closedHosts = await drainPendingHosts();
     const hosts = new Set(touchedHosts);
     for (const h of closedHosts) {
       const bare = stripWww(h);
-      // Don't wipe a whitelisted site, and don't yank storage out from under a
-      // host still open in another tab (matches the cookie-side open-tab guard).
       if (isWhitelisted(bare, settings) || hostHasOpenTab(bare)) continue;
       hosts.add(h);
     }
-    if (hosts.size && await hasBrowsingData()) {
+    const origins = storageOrigins(hosts);
+    if (origins.length && await hasBrowsingData()) {
       try {
-        await chrome.browsingData.remove(
-          { origins: storageOrigins(hosts) },
-          browsingDataTypes(settings),
-        );
+        await chrome.browsingData.remove({ origins }, browsingDataTypes(settings));
       } catch {}
     }
   }
@@ -1126,18 +1157,21 @@ async function sweepNonOpenCookies(tag = 'scheduled-sweep') {
   return totalDeleted;
 }
 
-async function cleanAllNonWhitelisted(tag = 'manual-clean-all') {
+async function cleanAllNonWhitelisted(tag = 'manual-clean-all', opts = {}) {
   const settings = await getSyncSettings();
+  const incognito = !!opts.incognito;
+  const storeId = opts.storeId !== undefined
+    ? opts.storeId
+    : await resolveStoreId(opts.tabId ?? null, incognito);
+  if (!storeId) return 0;
+
   const [unpart, part] = await Promise.all([
-    chrome.cookies.getAll({}),
-    chrome.cookies.getAll({ partitionKey: {} }).catch(() => []),
+    chrome.cookies.getAll({ storeId }),
+    chrome.cookies.getAll({ partitionKey: {}, storeId }).catch(() => []),
   ]);
   const all = unpart.concat(part);
   let deletedCount = 0;
   const touchedHosts = new Set();
-  // getAll({partitionKey:{}}) re-returns the unpartitioned set, so `all` holds
-  // each unpartitioned cookie twice. Dedup by identity (same key shape as the
-  // sweep path) so we don't fire a redundant chrome.cookies.remove per cookie.
   const seen = new Set();
   for (const c of all) {
     const bareKey = c.domain.replace(/^\./, '');
@@ -1145,21 +1179,17 @@ async function cleanAllNonWhitelisted(tag = 'manual-clean-all') {
     const dedupKey = `${c.storeId}|${bareKey}|${c.path}|${c.name}|${pkKey}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
-    // Governing host, not raw host_key: a partitioned youtube.com cookie under a
-    // non-whitelisted top-level site is deleted even though youtube is whitelisted.
     const host = cookieGoverningHost(c);
-    // Cross-site partitioned cookies are third-party junk (host ≠ partition
-    // site). With "remove third-party cookies" on, sweep them even when their
-    // top-level site is whitelisted — the whitelist protects the site's own
-    // context, not a tracker partitioned under it. Their governing origin's
-    // storage is left intact below (crossSite → not added to touchedHosts).
     const site = cookiePartitionSite(c);
-    const crossSite = !!site && settings.cleanThirdParty && !isFirstPartyPartitioned(c, site);
-    // First-party cookies obey per-cookie rules + whitelist; cross-site trackers
-    // are always swept (whitelist doesn't shield a tracker partitioned under it).
-    if (!crossSite && !shouldDeleteFirstParty(c.name, host, settings)) continue;
+    const isCrossSite = !!site && !isFirstPartyPartitioned(c, site);
+    if (isCrossSite) {
+      if (!settings.cleanThirdParty && isWhitelisted(host, settings)) continue;
+    } else {
+      if (!shouldDeleteFirstParty(c.name, host, settings)) continue;
+    }
     const bare = c.domain.replace(/^\./, '');
-    const url = `${c.secure ? 'https' : 'http'}://${bare}${c.path}`;
+    const cookiePath = c.path && c.path.startsWith('/') ? c.path : `/${c.path || ''}`;
+    const url = `${c.secure ? 'https' : 'http'}://${bare}${cookiePath}`;
     try {
       const removeArgs = { url, name: c.name, storeId: c.storeId };
       if (c.partitionKey) removeArgs.partitionKey = c.partitionKey;
@@ -1169,36 +1199,28 @@ async function cleanAllNonWhitelisted(tag = 'manual-clean-all') {
       // cross-site tracker (its top-level site's storage stays intact).
       if (removed) {
         deletedCount++;
-        if (!crossSite && !isWhitelisted(host, settings)) touchedHosts.add(host);
+        if (!isCrossSite && !isWhitelisted(host, settings)) touchedHosts.add(host);
       }
     } catch {}
   }
 
-  // browsingData cleanup. Two origin sources:
-  //   • touchedHosts — registrable domains of first-party cookies we deleted
-  //     (folded; storageOrigins expands the www. variant).
-  //   • real tab hostnames — the EXACT origins (subdomain-precise) of every site
-  //     the user has open or recently closed this session. Cookies are keyed by
-  //     registrable domain and can't reach storage on a deep subdomain
-  //     (forum.vivaldi.net) whose cookies live on the parent, nor a site that set
-  //     no cookie at all. Clean-all is the aggressive "clear EVERY site" action
-  //     (it already deletes open tabs' cookies), so we clear open tabs too —
-  //     only whitelisted hosts are spared.
-  if (anyStorageToggleOn(settings)) {
+  // browsingData cleanup (regular profile only).
+  if (!incognito && anyStorageToggleOn(settings)) {
     const hosts = new Set(touchedHosts);
-    const realHosts = [...tabUrlCache.values(), ...(await drainPendingHosts())];
+    const tabHostsList = [...tabUrlCache.values()]
+      .filter(e => !e?.incognito && e?.host)
+      .map(e => e.host);
+    const realHosts = [...tabHostsList, ...(await drainPendingHosts())];
     for (const h of realHosts) {
       const bare = stripWww(h || '');
-      if (!bare || !bare.includes('.')) continue;   // skip chrome:// pseudo-hosts
+      if (!bare || !isValidDomain(bare)) continue;
       if (isWhitelisted(bare, settings)) continue;
       hosts.add(h);
     }
-    if (hosts.size && await hasBrowsingData()) {
+    const origins = storageOrigins(hosts);
+    if (origins.length && await hasBrowsingData()) {
       try {
-        await chrome.browsingData.remove(
-          { origins: storageOrigins(hosts) },
-          browsingDataTypes(settings),
-        );
+        await chrome.browsingData.remove({ origins }, browsingDataTypes(settings));
       } catch {}
     }
   }
@@ -1247,24 +1269,12 @@ async function pruneGreylist() {
 // lowest-precedence layer: a host-specific rule for the same cookie name still
 // wins (see rulesForHost), so a per-site override beats the global default.
 
-// GLOBAL_RULES_KEY + the rule-matching functions (matchCookieName, rulesForHost,
-// ruleVerdict) live in lib/cookie-rules.js (imported above) — pure and tested.
-const COOKIE_RULES_MAX_DOMAINS = 50;
-const COOKIE_RULES_MAX_PER_DOMAIN = 20;
+// GLOBAL_RULES_KEY + rule-matching helpers live in lib/cookie-rules.js;
+// COOKIE_RULES_MAX_* caps live in lib/config-sanitize.js (imported above).
 const RULE_NAME_MAX = 64;
-// chrome.storage.sync caps a single key at 8 KB. cookieRules lives under ONE
-// key, so the domain/rule counts above are only upper bounds — this serialized
-// byte budget is the real guard. Every writer checks the candidate object
-// against it before set() so we never throw QUOTA_BYTES_PER_ITEM (which would
-// surface as a misleading failure in the options UI).
-const COOKIE_RULES_MAX_BYTES = 7000;
 
 function cookieRulesTooBig(obj) {
-  // Measure UTF-8 BYTES, not String.length (UTF-16 code units): the storage.sync
-  // 8 KB/item quota is bytes, so a multibyte rule name could slip past a
-  // .length check yet overflow the real limit on set().
-  try { return new TextEncoder().encode(JSON.stringify(obj)).length > COOKIE_RULES_MAX_BYTES; }
-  catch { return true; }
+  return utf8JsonBytes(obj) > COOKIE_RULES_MAX_BYTES;
 }
 
 // Combined first-party decision: should this cookie be DELETED given rules +
@@ -1296,7 +1306,8 @@ async function addRuleDomain(domain) {
   return serializeWrite(async () => {
     const { cookieRules = {} } = await chrome.storage.sync.get('cookieRules');
     if (cookieRules[domain]) return 'duplicate';
-    if (Object.keys(cookieRules).length >= COOKIE_RULES_MAX_DOMAINS) return 'full';
+    const domainCount = Object.keys(cookieRules).filter(k => k !== GLOBAL_RULES_KEY).length;
+    if (domainCount >= COOKIE_RULES_MAX_DOMAINS) return 'full';
     cookieRules[domain] = [];
     if (cookieRulesTooBig(cookieRules)) { delete cookieRules[domain]; return 'full'; }
     await chrome.storage.sync.set({ cookieRules });
@@ -1455,7 +1466,7 @@ async function buildProtectedIcons() {
 
 async function updateActionIcon(tabId, url) {
   if (!Number.isInteger(tabId)) return;
-  const host = stripWww(safeHostname(url || '') || '');
+  const host = stripWww(httpHostname(url || '') || '');
   let protectedSite = false;
   if (host) {
     const settings = await getSyncSettings();
@@ -1500,29 +1511,21 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   } catch {}
 });
 
-// === WHITELIST / GREYLIST WRITERS ===
-
-// A valid registrable hostname has at least one dot (e.g. example.com), no
-// scheme, no whitespace, no leading/trailing dot. Without this guard, using
-// the keyboard shortcut on chrome://settings would whitelist the bare token
-// "settings", which then matches every host that ends in ".settings" (none
-// in practice, but it's junk in storage and confuses the UI count).
-function isValidDomain(domain) {
-  if (typeof domain !== 'string') return false;
-  if (!domain || domain.length > 253) return false;
-  if (!/\./.test(domain)) return false;
-  if (/^\.|\.$/.test(domain)) return false;
-  if (/[\s/\\@:?#]/.test(domain)) return false;
-  return true;
+// Switching focus between browser windows doesn't fire tabs.onActivated; keep
+// the global context menu in sync with whichever window is focused.
+if (chrome.windows?.onFocusChanged) {
+  chrome.windows.onFocusChanged.addListener((windowId) => {
+    if (windowId === chrome.windows.WINDOW_ID_NONE) return;
+    refreshWhitelistMenuForActiveTab().catch(() => {});
+  });
 }
 
-// Returns a status string ('added' | 'duplicate' | 'full' | 'invalid') so the
-// popup/options UI can report the outcome. All list mutations funnel through
-// here (and removeFrom* / addToGreylist below) so they share serializeWrite's
-// single queue — the popup and options pages MUST message the SW rather than
-// read-modify-write chrome.storage.sync directly, or a concurrent context-menu
-// / keyboard / synced-device write can clobber theirs (lost update).
-// Read the two whitelist lists as clean arrays (defensive against bad synced data).
+// === WHITELIST / GREYLIST WRITERS ===
+// isValidDomain lives in lib/domains.js (imported above).
+
+// Returns a status string ('added' | 'duplicate' | 'covered' | 'full' |
+// 'public-suffix' | 'invalid') so the popup/options/welcome UIs can report
+// outcomes accurately. All list mutations funnel through serializeWrite.
 async function getWhitelistLists() {
   const { whitelist = [], whitelistExact = [] } = await chrome.storage.sync.get(['whitelist', 'whitelistExact']);
   return {
@@ -1532,12 +1535,15 @@ async function getWhitelistLists() {
 }
 
 // Add a WILDCARD entry (covers the host + all its subdomains). Coverage/pruning
-// logic lives in lib/whitelist (planAddWildcard); here we just do storage I/O.
+// logic lives in lib/whitelist (planAddWildcard); here we enforce public-suffix
+// safety + storage.sync's 8 KB/item byte budget.
 async function addToWhitelist(domain) {
   if (!isValidDomain(domain)) return 'invalid';
+  if (MULTI_SUFFIXES.has(domain)) return 'public-suffix';
   return serializeWrite(async () => {
     const p = planAddWildcard(await getWhitelistLists(), domain, WHITELIST_MAX_ENTRIES);
     if (p.result !== 'added') return p.result;
+    if (utf8JsonBytes(p.whitelist) > SYNC_ITEM_MAX_BYTES) return 'full';
     await chrome.storage.sync.set({ whitelist: p.whitelist, whitelistExact: p.whitelistExact });
     return 'added';
   });
@@ -1549,6 +1555,7 @@ async function addToWhitelistExact(host) {
   return serializeWrite(async () => {
     const p = planAddExact(await getWhitelistLists(), host, WHITELIST_MAX_ENTRIES);
     if (p.result !== 'added') return p.result;
+    if (utf8JsonBytes(p.whitelistExact) > SYNC_ITEM_MAX_BYTES) return 'full';
     await chrome.storage.sync.set({ whitelistExact: p.whitelistExact });
     return 'added';
   });
@@ -1598,21 +1605,32 @@ async function removeFromGreylist(domain) {
 }
 
 async function addToGreylist(domain) {
-  if (!isValidDomain(domain)) return;
-  await serializeWrite(async () => {
+  if (!isValidDomain(domain)) return 'invalid';
+  return serializeWrite(async () => {
     const { greylist = {}, greylistDurationDays = 7 } = await chrome.storage.sync.get(
       ['greylist', 'greylistDurationDays']
     );
-    const keys = Object.keys(greylist);
-    if (keys.length >= GREYLIST_MAX_ENTRIES && !(domain in greylist)) {
+    const next = { ...(greylist && typeof greylist === 'object' && !Array.isArray(greylist) ? greylist : {}) };
+    next[domain] = Date.now() + greylistDurationDays * 86400 * 1000;
+    // Evict oldest entries if over the entry cap OR chrome.storage.sync's byte budget.
+    const evictOldest = () => {
       let oldestKey = null, oldestExp = Infinity;
-      for (const k of keys) {
-        if (greylist[k] < oldestExp) { oldestExp = greylist[k]; oldestKey = k; }
+      for (const k of Object.keys(next)) {
+        if (k === domain) continue;
+        if (next[k] < oldestExp) { oldestExp = next[k]; oldestKey = k; }
       }
-      if (oldestKey) delete greylist[oldestKey];
+      if (!oldestKey) return false;
+      delete next[oldestKey];
+      return true;
+    };
+    while (Object.keys(next).length > GREYLIST_MAX_ENTRIES) {
+      if (!evictOldest()) break;
     }
-    greylist[domain] = Date.now() + greylistDurationDays * 86400 * 1000;
-    await chrome.storage.sync.set({ greylist });
+    while (utf8JsonBytes(next) > SYNC_ITEM_MAX_BYTES) {
+      if (!evictOldest()) return 'full';
+    }
+    await chrome.storage.sync.set({ greylist: next });
+    return 'added';
   });
 }
 
@@ -1620,7 +1638,7 @@ async function addToGreylist(domain) {
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!tab?.url) return;
-  const realHost = safeHostname(tab.url) || '';
+  const realHost = httpHostname(tab.url) || '';
   const host = stripWww(realHost);
   if (!host) return;
   if (info.menuItemId === 'whitelist-site') {
@@ -1636,10 +1654,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     // that actually protects this host, which may be a parent domain.
     await removeFromWhitelist(host);
   } else if (info.menuItemId === 'force-clean') {
-    // Per-site manual clean. Pass the real hostname so origin-keyed storage is
-    // cleared under the exact origin (matches the popup/nav/tab-close paths).
-    // manualSiteClean = whole-site scope + a follow-up pass for re-set cookies.
-    const count = await manualSiteClean(host, realHost);
+    // Per-site manual clean, scoped to the clicked tab's cookie store.
+    const count = await manualSiteClean(host, realHost, { incognito: !!tab.incognito, tabId: tab.id });
     if (count > 0) maybeShowRating(tab.id);
   }
 });
@@ -1653,13 +1669,15 @@ chrome.commands.onCommand.addListener(async (command) => {
       await chrome.storage.sync.set({ enabled: !enabled });
     });
   } else if (command === 'whitelist-current-site') {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     if (!tab?.url) return;
-    const host = stripWww(safeHostname(tab.url) || '');
+    const host = stripWww(httpHostname(tab.url) || '');
+    if (!host) return;
     await addToWhitelist(host);
   } else if (command === 'force-clean-now') {
-    const count = await cleanAllNonWhitelisted();
-    if (count > 0) maybeShowRating(null);
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const count = await cleanAllNonWhitelisted('manual-clean-all', { incognito: !!tab?.incognito, tabId: tab?.id ?? null });
+    if (count > 0) maybeShowRating(tab?.id ?? null);
   }
 });
 
@@ -1675,27 +1693,31 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     try {
       if (msg?.action === 'force-clean' && msg.hostname) {
-        // Per-site manual clean (popup "Clean now"). The popup already strips
-        // www, so target === realHost here; that's fine — cleanCookiesForDomain's
-        // storageOrigins() re-expands to both bare and www. forms, so origin-keyed
-        // storage (service worker / Cache / etc.) is still covered.
-        // manualSiteClean = whole-site scope (parent + sibling hosts) plus a
-        // follow-up pass for cookies the page re-sets right after the clean.
-        const count = await manualSiteClean(stripWww(msg.hostname), msg.hostname);
+        const cleanOpts = {
+          incognito: !!msg.incognito,
+          tabId: Number.isInteger(msg.tabId) ? msg.tabId : null,
+        };
+        if (typeof msg.storeId === 'string') cleanOpts.storeId = msg.storeId;
+        const count = await manualSiteClean(stripWww(msg.hostname), msg.hostname, cleanOpts);
         sendResponse({ ok: true, count });
-        if (count > 0) maybeShowRating(null);
+        if (count > 0) maybeShowRating(cleanOpts.tabId);
       } else if (msg?.action === 'force-clean-all') {
-        const count = await cleanAllNonWhitelisted();
+        const cleanOpts = {
+          incognito: !!msg.incognito,
+          tabId: Number.isInteger(msg.tabId) ? msg.tabId : null,
+        };
+        if (typeof msg.storeId === 'string') cleanOpts.storeId = msg.storeId;
+        const count = await cleanAllNonWhitelisted('manual-clean-all', cleanOpts);
         sendResponse({ ok: true, count });
-        if (count > 0) maybeShowRating(null);
+        if (count > 0) maybeShowRating(cleanOpts.tabId);
       } else if (msg?.action === 'add-greylist' && msg.hostname) {
-        await addToGreylist(stripWww(msg.hostname));
-        sendResponse({ ok: true });
+        const result = await addToGreylist(normalizeDomainInput(msg.hostname));
+        sendResponse({ ok: true, result });
       } else if (msg?.action === 'add-whitelist' && msg.hostname) {
-        const result = await addToWhitelist(stripWww(msg.hostname));
+        const result = await addToWhitelist(normalizeDomainInput(msg.hostname));
         sendResponse({ ok: true, result });
       } else if (msg?.action === 'add-whitelist-exact' && msg.hostname) {
-        const result = await addToWhitelistExact(stripWww(msg.hostname));
+        const result = await addToWhitelistExact(normalizeDomainInput(msg.hostname));
         sendResponse({ ok: true, result });
       } else if (msg?.action === 'remove-whitelist' && msg.hostname) {
         const removed = await removeFromWhitelist(msg.hostname, !!msg.exact);
@@ -1707,7 +1729,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const removed = await removeFromGreylist(msg.hostname);
         sendResponse({ ok: true, removed });
       } else if (msg?.action === 'rule-add-domain' && msg.domain) {
-        const result = await addRuleDomain(stripWww(msg.domain));
+        const result = await addRuleDomain(normalizeDomainInput(msg.domain));
         sendResponse({ ok: true, result });
       } else if (msg?.action === 'rule-remove-domain' && msg.domain) {
         const removed = await removeRuleDomain(msg.domain);

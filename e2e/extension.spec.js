@@ -75,3 +75,88 @@ test('cookie cleanup: EXACT entry keeps only the host, its subdomain is cleaned'
   expect(await driver.getCookie('https://cf-exact.com/', 'sid'), 'exact host kept').toBeTruthy();
   expect(await driver.getCookie('https://sub.cf-exact.com/', 'sid'), 'subdomain NOT covered by exact → cleaned').toBeNull();
 });
+
+test('popup whitelist counter includes both wildcard and exact entries', async ({ driver, context, extensionId }) => {
+  await driver.setSync({
+    whitelist: ['wild.example.com'],
+    whitelistExact: ['exact-one.example.com', 'exact-two.example.com'],
+  });
+  const popup = await context.newPage();
+  const errors = [];
+  popup.on('pageerror', e => errors.push(e.message));
+  await popup.goto(`chrome-extension://${extensionId}/popup.html`);
+  await expect(popup.locator('#whitelist-count')).toHaveText('3');
+  expect(errors, errors.join('\n')).toEqual([]);
+  await popup.close();
+});
+
+test('popup "Clean now" on a greylisted site reports SKIPPED (GREYLISTED)', async ({ driver, context, extensionId }) => {
+  await driver.setSync({ enabled: true, whitelist: [], whitelistExact: [], greylist: {} });
+  await driver.send({ action: 'add-greylist', hostname: 'grey-popup.test' });
+  await driver.setCookie('https://grey-popup.test/', 'sid', '1');
+
+  const popup = await context.newPage();
+  const errors = [];
+  popup.on('pageerror', e => errors.push(e.message));
+  // Mock active tab lookup inside popup so it inspects grey-popup.test directly.
+  await popup.addInitScript(() => {
+    const origQuery = chrome.tabs.query.bind(chrome.tabs);
+    chrome.tabs.query = (q, cb) => {
+      if (q && q.active && q.currentWindow) {
+        const fake = [{ id: 99999, url: 'https://grey-popup.test/', incognito: false }];
+        if (cb) { cb(fake); return; }
+        return Promise.resolve(fake);
+      }
+      return origQuery(q, cb);
+    };
+    window.close = () => {};
+  });
+  await popup.goto(`chrome-extension://${extensionId}/popup.html`);
+  await expect(popup.locator('#site-name')).toHaveText('grey-popup.test');
+  await expect(popup.locator('#site-status')).toContainText('GREYLISTED');
+
+  await popup.click('#clean-btn');
+  await expect(popup.locator('#site-status')).toHaveText('SKIPPED (GREYLISTED)');
+  expect(await driver.getCookie('https://grey-popup.test/', 'sid'), 'greylisted cookie preserved').toBeTruthy();
+  expect(errors, errors.join('\n')).toEqual([]);
+  await popup.close();
+});
+
+test('welcome page validates public suffixes and reflects actual removals & counts', async ({ driver, context, extensionId }) => {
+  await driver.setSync({
+    enabled: true,
+    whitelist: ['keep-me.com', 'drop-me.com'],
+    whitelistExact: ['exact-only.com'],
+  });
+  const welcome = await context.newPage();
+  const errors = [];
+  welcome.on('pageerror', e => errors.push(e.message));
+  await welcome.goto(`chrome-extension://${extensionId}/welcome.html`);
+
+  // Preloaded whitelist renders both items.
+  await expect(welcome.locator('#domains li')).toHaveCount(2);
+
+  // Public suffix with trailing dot must be rejected and NOT added.
+  await welcome.fill('#domain-input', 'co.uk.');
+  await welcome.click('#add-domain');
+  await expect(welcome.locator('#domains li')).toHaveCount(2);
+
+  // Remove a preloaded domain, add a new one, then continue to Step 2 → Step 3.
+  await welcome.locator('#domains li', { hasText: 'drop-me.com' }).locator('.remove').click();
+  await welcome.fill('#domain-input', 'https://www.Added-Site.org/');
+  await welcome.click('#add-domain');
+  await welcome.click('#skip-btn'); // "Continue with 2 sites" commits removals + additions
+  await welcome.click('#skip-bd');  // Step 2 → Step 3
+
+  // Step 3 shows combined wildcard + exact count (2 + 1 = 3) and real enabled state (ON).
+  await expect(welcome.locator('#done-whitelist')).toHaveText('3');
+  await expect(welcome.locator('#done-state')).toHaveText('ON');
+
+  const sync = await driver.getSync(['whitelist', 'whitelistExact']);
+  expect(sync.whitelist).toContain('keep-me.com');
+  expect(sync.whitelist).toContain('added-site.org');
+  expect(sync.whitelist).not.toContain('drop-me.com');
+  expect(sync.whitelist).not.toContain('co.uk');
+  expect(errors, errors.join('\n')).toEqual([]);
+  await welcome.close();
+});
